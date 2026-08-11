@@ -20,6 +20,8 @@ using namespace std;
 //This should not be hard-coded, I think, but read in from the database (or perhaps not, if it never changes? For now we keep it hard-coded)
 // const int APVMAP[128] = {1, 33, 65, 97, 9, 41, 73, 105, 17, 49, 81, 113, 25, 57, 89, 121, 3, 35, 67, 99, 11, 43, 75, 107, 19, 51, 83, 115, 27, 59, 91, 123, 5, 37, 69, 101, 13, 45, 77, 109, 21, 53, 85, 117, 29, 61, 93, 125, 7, 39, 71, 103, 15, 47, 79, 111, 23, 55, 87, 119, 31, 63, 95, 127, 0, 32, 64, 96, 8, 40, 72, 104, 16, 48, 80, 112, 24, 56, 88, 120, 2, 34, 66, 98, 10, 42, 74, 106, 18, 50, 82, 114, 26, 58, 90, 122, 4, 36, 68, 100, 12, 44, 76, 108, 20, 52, 84, 116, 28, 60, 92, 124, 6, 38, 70, 102, 14, 46, 78, 110, 22, 54, 86, 118, 30, 62, 94, 126};
 
+// Adapted class to accomodate ML Hit finding.
+
 SBSGEMModule::SBSGEMModule( const char *name, const char *description,
 			    THaDetectorBase* parent ):
   THaSubDetector(name,description,parent)
@@ -1518,8 +1520,9 @@ Int_t   SBSGEMModule::Decode( const THaEvData& evdata ){
   vector<Double_t> &commonModeSubtractedADC = fCommonModeSubtractedADC_APV;
 
   
-  
-  
+  std::cout << "\n*** DECODING EvNo: " << evdata.GetEvNum() << std::endl;
+  std::cout << "TRIGPHASE: " << trigphase << std::endl;
+
   //Now, how are we going to implement any kind of common-mode "sag" correction?
   // 1. It has to be optional
   // 2. It will probably require some new optional user-adjustable database parameters to control the behavior.
@@ -1579,7 +1582,13 @@ Int_t   SBSGEMModule::Decode( const THaEvData& evdata ){
 	    hMPD_FineTimeStamp_vs_Fiber->Fill( fiber, fTfine_by_APV[apvcounter] * 4.0 );
 	  }
 	  
-	  Long64_t Tcoarse = Thigh << 16 | ( Tlow << 8 );
+	  //ULong64_t Tcoarse = Thigh << 16 | ( Tlow << 8 );
+    // "TIMESTAMP_COARSE0" <= bits 15:0 coarse timestamp from the MPD
+    // "TIMESTAMP_COARSE1 bits 3:0" <= bits 19:16 coarse timestamp from the MPD
+    // According to the 'SSP_MPD_EventFormat_Nov2021.pdf' document, the first 8 bits of TIMESTAMP_COARSE0 (==Tlow here) give the MPD fine time stamp and the next 16 bits give the 16 least significant bits of the MPT coarse time stamp.
+    // And from Ben's description, the least 4 bits of the TIMESTAMP_COARSE1 (==Thigh here) give the 4 most significant bits of the MPD coarse time stamp. So we need to assemble the MPD coarse time stamp as follows:
+    // Right shif Tlow by 8 bits to get rid of the fine time stamp, then take the bitwise OR with Thigh (after masking to get the least 4 bits and left shifting by 16 bits) to get the correct coarse time stamp.
+    ULong64_t Tcoarse = (Thigh & 0x0000000F) << 16 | (Tlow >> 8);
 	  double Tc = double(Tcoarse);
 	  
 	  if( EvCnt == 0 ) fT0_by_APV[apvcounter] = Tc;
@@ -1595,10 +1604,31 @@ Int_t   SBSGEMModule::Decode( const THaEvData& evdata ){
 	  //Tcoarse and Tfine, but this should be fine for initial checkout of decoding:
 	  fTimeStamp_ns_by_APV[apvcounter] = 24.0 * fTcoarse_by_APV[apvcounter] + 4.0 * (fTfine_by_APV[apvcounter] % 6);
 
-	  // std::cout << "fiber, apvcounter, EvCnt, Tcoarse, Tfine, time stamp ns = " << fiber << ", " <<  apvcounter << ", "
-	  // 	    << fEventCount_by_APV[apvcounter] << ", " 
-	  // 	    << Tcoarse << ", " << fTfine_by_APV[apvcounter] << ", "
-	  // 	    << fTimeStamp_ns_by_APV[apvcounter] << std::endl;
+	  //std::cout << "fiber, apvcounter, EvCnt, Tcoarse, TStime, TtrigPhase, C, Tfine, time stamp ns = " << fiber << ", " <<  apvcounter << ", "
+	  //    	    << fEventCount_by_APV[apvcounter] << ", " 
+	  //    	    << Tcoarse << ", " << ((evtime/6)&0xFFFFF) << ", " << trigphase << ", " << (Tcoarse*6 - (evtime & 0xFFFFF)) << ", " << fTfine_by_APV[apvcounter] << ", "
+	  //    	    << fTimeStamp_ns_by_APV[apvcounter] << std::endl;
+    UInt_t dT = Tcoarse - ((evtime/6)&0xFFFFFULL);
+
+    if ( dT == 162 ) std::cout << "Coarse MPD Ts - TS Ts: " << dT << std::endl;
+    else if ( dT == 163  );
+    else std::cout << "ATTN! Coarse MPD Ts - TS Ts: " << dT << std::endl;
+
+    //std::cout << "Coarse MPD Ts - TS Ts: " <<  << std::endl;
+
+    //if ( trigphase != 0 ){
+      //std::cout << "TRIGPHASE: " << trigphase << std::endl;
+      //std::array<ULong64_t, 51> matches{};
+      // for (UInt_t C = 0; C <= 1000; ++C) {
+      //   UInt_t predicted = ((evtime + C) / 6ULL) & 0xFFFFFULL;
+
+      //   if (predicted == Tcoarse) {
+      //     std::cout << "Matches for C: " << C << std::endl;
+      //     break;
+      //       //++matches[C];
+      //   }
+      // }
+    //}
 							   
 	  break;
 	}	
