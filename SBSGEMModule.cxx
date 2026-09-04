@@ -23,6 +23,8 @@
 #include <utility>
 #include <fstream> //temp
 #include <limits>
+#include <cmath>
+#include <map>
 
 
 
@@ -148,6 +150,7 @@ SBSGEMModule::SBSGEMModule( const char *name, const char *description,
   fRawADC_nopedsub_APV.resize( MAXNSAMP_PER_APV );
   fPedSubADC_APV.resize( MAXNSAMP_PER_APV );
   fCommonModeSubtractedADC_APV.resize( MAXNSAMP_PER_APV );
+  fGoodADC_APV.resize( MAXNSAMP_PER_APV );
 
   fCM_online.resize( fN_MPD_TIME_SAMP );
   
@@ -254,10 +257,7 @@ SBSGEMModule::SBSGEMModule( const char *name, const char *description,
   fUseMLHitFinder = kFALSE;
   fMLHitFinderInitialized = kFALSE;
 
-  fMLModelPath =
-    "/work/halla/sbs/bhasitha/"
-    "Tracking_ML/Deployment/models/"
-    "gem_hitfinder.onnx";
+  fMLModelPath = "gem_hitfinder.onnx";
 
   return;
 }
@@ -347,6 +347,10 @@ Int_t SBSGEMModule::ReadDatabase( const TDatime& date ){
   std::vector<double> t0hit_temp, tsigmahit_temp;
   std::vector<double> t0hit_deconv_temp, tsigmahit_deconv_temp;
   std::vector<double> t0hit_fit_temp, tsigmahit_fit_temp;
+
+  // Initialize ML hit finding to false. We only do ML hit finding if it is specifically mentioned in the DB.
+  fUseMLHitFinder = kFALSE;
+  int use_ml_hitfinder = fUseMLHitFinder ? 1 : 0;
   
   const DBRequest request[] = {
     { "chanmap",        &fChanMapData,        kIntV, 0, 0, 0}, // mandatory: decode map info
@@ -370,6 +374,7 @@ Int_t SBSGEMModule::ReadDatabase( const TDatime& date ){
     { "threshold_sample",  &fThresholdSample, kDouble, 0, 1, 1}, //(optional): threshold on max. ADC sample to keep strip (baseline-subtracted)
     { "threshold_stripsum", &fThresholdStripSum, kDouble, 0, 1, 1}, //(optional): threshold on sum of ADC samples on a strip (baseline-subtracted)
     { "threshold_clustersum", &fThresholdClusterSum, kDouble, 0, 1, 1}, //(optional): threshold on sum of all ADCs over all strips in a cluster (baseline-subtracted)
+    { "ml_model_path", &fMLModelPath, kString, 0, 1, 1}, // optional ONNX model path, searchable at tracker level
     { "threshold_sample_deconv", &fThresholdSampleDeconv, kDouble, 0, 1, 1 },
     { "threshold_maxcombo_deconv", &fThresholdDeconvADCMaxCombo, kDouble, 0, 1, 1 },
     { "threshold_clustersum_deconv", &fThresholdClusterSumDeconv, kDouble, 0, 1, 1 },
@@ -468,6 +473,7 @@ Int_t SBSGEMModule::ReadDatabase( const TDatime& date ){
     { "threshV_wTScorr_vs_trigphase", &fThreshV_wTScorr_vs_TrigPhase, kDoubleV, 0, 1, 1 },
     { "threshU_uTScorr_vs_trigphase", &fThreshU_uTScorr_vs_TrigPhase, kDoubleV, 0, 1, 1 },
     { "threshV_uTScorr_vs_trigphase", &fThreshV_uTScorr_vs_TrigPhase, kDoubleV, 0, 1, 1 },
+    { "do_ML_hitfinding", &use_ml_hitfinder, kInt, 0, 1, 1 },
     {0}
   };
   status = LoadDB( file, date, request, fPrefix, 1 ); //The "1" after fPrefix means search up the tree
@@ -523,9 +529,9 @@ Int_t SBSGEMModule::ReadDatabase( const TDatime& date ){
   //<< " fThresholdSample " << fThresholdSample << std::endl;
   
   if( fIsMC ){
-    fCommonModeFlag = -1;
+    //fCommonModeFlag = -1; // commented out by ADR for 'full-readout' digitized data replay.
     fPedestalMode = false;
-    fOnlineZeroSuppression = true;
+    //fOnlineZeroSuppression = true; // commented out by ADR for 'full-readout' digitized data replay.
     fAPVmapping = SBSGEM::kMC;
   }
 
@@ -709,26 +715,34 @@ Int_t SBSGEMModule::ReadDatabase( const TDatime& date ){
     } 
   }
 
+
   // //resize all the "decoded strip" arrays to their maximum possible values for this module:
   UInt_t nstripsmax = fNstripsU + fNstripsV;
   
   fStrip.resize( nstripsmax );
   fAxis.resize( nstripsmax );
   fADCsamples.resize( nstripsmax );
+  fGoodADCsamples.resize( nstripsmax );
+  fStrip_goodADC.resize( nstripsmax );
+  fAxis_goodADC.resize( nstripsmax );
   fRawADCsamples.resize( nstripsmax );
   fADCsamples_deconv.resize( nstripsmax );
-  //The lines below are problematic and unnecessary
+  
   for( unsigned int istrip=0; istrip<nstripsmax; istrip++ ){
     fADCsamples[istrip].resize( fN_MPD_TIME_SAMP );
     fRawADCsamples[istrip].resize( fN_MPD_TIME_SAMP );
     fADCsamples_deconv[istrip].resize( fN_MPD_TIME_SAMP );
+    fGoodADCsamples[istrip].resize( fN_MPD_TIME_SAMP );
   }
   
   fADCsums.resize( nstripsmax );
   fADCsumsDeconv.resize( nstripsmax );
   fStripADCavg.resize( nstripsmax );
+  fStripGoodADCavg.resize( nstripsmax );
   fStripIsU.resize( nstripsmax );
   fStripIsV.resize( nstripsmax );
+  fStripIsU_goodADC.resize( nstripsmax );
+  fStripIsV_goodADC.resize( nstripsmax );
   fStripOnTrack.resize( nstripsmax );
   fStripIsNeg.resize( nstripsmax );
   fStripIsNegU.resize( nstripsmax );
@@ -737,12 +751,14 @@ Int_t SBSGEMModule::ReadDatabase( const TDatime& date ){
   fStripIsNegOnTrackU.resize( nstripsmax );
   fStripIsNegOnTrackV.resize( nstripsmax );
   fStripRaw.resize( nstripsmax );
+  fStripRaw_goodADC.resize( nstripsmax );
   fStripEvent.resize( nstripsmax );
   fStripCrate.resize( nstripsmax );
   fStripMPD.resize( nstripsmax );
   fStripADC_ID.resize( nstripsmax );
   fStripTrackIndex.resize( nstripsmax );
   fKeepStrip.resize( nstripsmax );
+  fKeepStrip_goodADC.resize( nstripsmax );
   fMaxSamp.resize( nstripsmax );
   fMaxSampDeconv.resize( nstripsmax );
   fMaxSampDeconvCombo.resize( nstripsmax );
@@ -769,9 +785,14 @@ Int_t SBSGEMModule::ReadDatabase( const TDatime& date ){
   fStripUonTrack.resize( nstripsmax );
   fStripVonTrack.resize( nstripsmax );
 
+  fGoodADCsums.resize( nstripsmax );
+  fStripIsU_goodADC.resize( nstripsmax );
+  fStripIsV_goodADC.resize( nstripsmax );
+
   fADCsamples1D.resize( nstripsmax * fN_MPD_TIME_SAMP );
   fRawADCsamples1D.resize( nstripsmax * fN_MPD_TIME_SAMP );
   fADCsamplesDeconv1D.resize( nstripsmax * fN_MPD_TIME_SAMP );
+  fGoodADCsamples1D.resize( nstripsmax * fN_MPD_TIME_SAMP );
  
   
   //default all common-mode mean and RMS values to 0 and 10 respectively if they were
@@ -1160,50 +1181,17 @@ Int_t SBSGEMModule::ReadDatabase( const TDatime& date ){
   //   }
   // }
 
-
-
-
-
-
-
-
-
-
-
   // ============================================================
-  // ML hit finder initialization - Bhasitha
-  //
-  // Initial deployment test:
-  // enable only sbs.gemFT.m0
+  // ML hit finder initialization - Bhasitha (changed by ADR to be DB configurable 8/27/2026)
   // ============================================================
-
-  fUseMLHitFinder = kFALSE;
+  
+  fUseMLHitFinder = use_ml_hitfinder != 0;
   fMLHitFinderInitialized = kFALSE;
-
-
-  if( GetParent() != nullptr ){
-
-    const std::string parent_name =
-      GetParent()->GetName();
-
-    const std::string module_name =
-      GetName();
-
-
-    if(
-        parent_name == "gemFT" &&
-        module_name == "m0"
-      ){
-
-      fUseMLHitFinder = kTRUE;
-    }
-  }
-
-
+  
   // ============================================================
-  // Initialize ML model only for selected module
+  // Initialize ML model only for selected modules
   // ============================================================
-
+ 
   if( fUseMLHitFinder ){
 
     std::cout
@@ -1217,15 +1205,10 @@ Int_t SBSGEMModule::ReadDatabase( const TDatime& date ){
 
 
     // Create persistent ML hit finder object
-    fMLHitFinder =
-      std::make_unique<SBSGEMMLHitFinder>();
-
+    fMLHitFinder = std::make_unique<SBSGEMMLHitFinder>();
 
     // Load ONNX model
-    fMLHitFinderInitialized =
-      fMLHitFinder->Initialize(
-        fMLModelPath
-      );
+    fMLHitFinderInitialized = fMLHitFinder->Initialize( fMLModelPath );
 
 
     if( !fMLHitFinderInitialized ){
@@ -1244,11 +1227,7 @@ Int_t SBSGEMModule::ReadDatabase( const TDatime& date ){
     }
 
 
-    std::cout
-      << "[SBSGEMModule::ReadDatabase] "
-      << "ML model initialized successfully."
-      << std::endl;
-
+    std::cout << "[SBSGEMModule::ReadDatabase] " << "ML model initialized successfully." << std::endl;
 
     // ============================================================
     // Temporary ONNX smoke test
@@ -1446,7 +1425,7 @@ Int_t SBSGEMModule::ReadGeometry( FILE *file, const TDatime &date, Bool_t requir
       fYax.SetXYZ( RotTemp.XY(), RotTemp.YY(), RotTemp.ZY() );
       fZax.SetXYZ( RotTemp.XZ(), RotTemp.YZ(), RotTemp.ZZ() );
     }
-  } else
+  } else 
     DefineAxes(0);
 
   return 0;
@@ -1513,6 +1492,27 @@ Int_t SBSGEMModule::DefineVariables( EMode mode ) {
     { "strip.ontrackV", "V strip on track", kUInt, 0, &(fStripVonTrack[0]), &fNstrips_hit },
     { nullptr },
   };
+
+  Int_t ret = DefineVarsFromList( varstrip, mode );
+
+  if( ret != kOK )
+    return ret;
+
+  VarDef varstrip_goodADC[] = {
+    { "strip.nstripsfired_goodADC", "Number of good-ADC strips fired", kUInt, 0, &fNstrips_hit_goodADC },
+    { "strip.ADCsamples_goodADC", "MC Good ADC samples (index = isamp+Nsamples*istrip)", kInt, 0, &(fGoodADCsamples1D[0]), &fNdecoded_goodADCsamples},
+    { "strip.istrip_goodADC", "strip index good-ADC", kUInt, 0, &(fStrip_goodADC[0]), &fNstrips_hit_goodADC },
+    { "strip.ADCsum_goodADC", "Sum of Good ADC samples on a strip", kDouble, 0, &(fGoodADCsums[0]), &fNstrips_hit_goodADC },
+    { "strip.ADCavg_goodADC", "average of Good ADC samples on a strip", kDouble, 0, &(fStripGoodADCavg[0]), &fNstrips_hit_goodADC },
+    { "strip.IsU_goodADC", "U strip? good-ADC", kUInt, 0, &(fStripIsU_goodADC[0]), &fNstrips_hit_goodADC },
+    { "strip.IsV_goodADC", "V strip? good-ADC", kUInt, 0, &(fStripIsV_goodADC[0]), &fNstrips_hit_goodADC },
+    { nullptr },
+  };
+
+  ret = DefineVarsFromList( varstrip_goodADC, mode );
+
+  if( ret != kOK )
+    return ret;
   
   // //Raw strip info:
   // RVarDef varstrip[] = {
@@ -1534,11 +1534,6 @@ Int_t SBSGEMModule::DefineVariables( EMode mode ) {
   // };
 
 
-  Int_t ret = DefineVarsFromList( varstrip, mode );
-
-  if( ret != kOK )
-    return ret;
-
   //Note: for both 1D clusters and 2D hits,
   //we should add some of the new variables relating to deconvolution in these arrays, but
   //that should take a lower priority than the ones in SBSGEMSpectrometerTracker relating to hits that
@@ -1549,6 +1544,8 @@ Int_t SBSGEMModule::DefineVariables( EMode mode ) {
     { "clust.nclustu_neg",   "Number of clusters in u that are negative",   "fNclustU_neg" },
     { "clust.nclustu_tot", "Total number of U clusters found in total active area", "fNclustU_total" },
     { "clust.clustu_strips",   "u clusters strip multiplicity",   "fUclusters.nstrips" },
+    { "clust.clustu_istriplo", "u cluster lowest strip", "fUclusters.istriplo" },
+    { "clust.clustu_istripmax", "u cluster maximum strip", "fUclusters.istripmax" },
     { "clust.clustu_pos",   "u clusters position",   "fUclusters.hitpos_mean" },
     { "clust.clustu_adc",   "u clusters adc sum",   "fUclusters.clusterADCsum" },
     { "clust.clustu_time",   "u clusters time",   "fUclusters.t_mean" },
@@ -1558,6 +1555,8 @@ Int_t SBSGEMModule::DefineVariables( EMode mode ) {
     { "clust.nclustv_neg",   "Number of clusters in v that are negative",   "fNclustV_neg" },
     { "clust.nclustv_tot", "Total number of V clusters found in total active area", "fNclustV_total" },
     { "clust.clustv_strips",   "v clusters strip multiplicity",   "fVclusters.nstrips" },
+    { "clust.clustv_istriplo", "v cluster lowest strip", "fVclusters.istriplo" },
+    { "clust.clustv_istripmax", "v cluster maximum strip", "fVclusters.istripmax" },
     { "clust.clustv_pos",   "v clusters position",   "fVclusters.hitpos_mean" },
     { "clust.clustv_adc",   "v clusters adc sum",   "fVclusters.clusterADCsum" },
     { "clust.clustv_time",   "v clusters time",   "fVclusters.t_mean" },
@@ -1588,6 +1587,8 @@ Int_t SBSGEMModule::DefineVariables( EMode mode ) {
     { "hit.hit_iuclust", "index in u cluster array", "fHits.iuclust" },
     { "hit.hit_ivclust", "index in v cluster array", "fHits.ivclust" },
     { "hit.ontrack", "hit is on track", "fHits.ontrack" },
+    {"hit.goodADC_ADCavg", "(goodADCU+goodADCV)/2", "fHits.goodADC_Ehit"},
+    {"hit.isMLhit", "is this a ML hit?", "fHits.isMLhit"},
     { nullptr },
   };
 
@@ -1606,11 +1607,67 @@ Int_t SBSGEMModule::DefineVariables( EMode mode ) {
   RVarDef varmisc[] = {
     {"ontrack", "Track passed through this module", "fTrackPassedThrough" },
     {"layer", "Layer number of this module", "fLayer" },
+    {"roi.inmod", "Does the region-of-interest defined by the constraint-points/widths overlap with the module?", "fIsROIinMod"},
+    {"roi.xmin", "xmin of the region-of-interest", "fROI_xmin"},
+    {"roi.xmax", "xmax of the region-of-interest", "fROI_xmax"},
+    {"roi.ymin", "ymin of the region-of-interest", "fROI_ymin"},
+    {"roi.ymax", "ymax of the region-of-interest", "fROI_ymax"},
+    {"roi.ustrip_min", "Minimum U strip within the region-of-interest", "fStripUc_min"},
+    {"roi.ustrip_max", "Maximum U strip within the region-of-interest", "fStripUc_max"},
+    {"roi.vstrip_min", "Minimum V strip within the region-of-interest", "fStripVc_min"},
+    {"roi.vstrip_max", "Maximum V strip within the region-of-interest", "fStripVc_max"},
     { nullptr },
   };
 
   ret = DefineVarsFromList( vartiming, mode );
   ret = DefineVarsFromList( varmisc, mode );
+  
+  if( ret != kOK )
+    return ret;
+
+  RVarDef vargoodADCclust[] = {
+    { "goodADCclust.nclustu",   "Number of good-ADC clusters in u",   "fNclustU_goodADC" },
+    //{ "goodADCclust.nclustu_tot", "Total number of U clusters found in total active area", "fNclustU_total" },
+    { "goodADCclust.clustu_strips",   "Good-ADC u clusters strip multiplicity",   "fUclusters_goodADC.nstrips" },
+    { "goodADCclust.clustu_istriplo", "Good-ADC u cluster lowest strip", "fUclusters_goodADC.istriplo" },
+    { "goodADCclust.clustu_istripmax", "Good-ADC u cluster maximum strip", "fUclusters_goodADC.istripmax" },
+    { "goodADCclust.clustu_pos",   "Good-ADC u clusters position",   "fUclusters_goodADC.hitpos_mean" },
+    { "goodADCclust.clustu_adc",   "u clusters adc sum",   "fUclusters_goodADC.clusterADCsum" },
+    //{ "goodADCclust.clustu_time",   "u clusters time",   "fUclusters_goodADC.t_mean" },
+    { "goodADCclust.nclustv",   "Number of good-ADC clusters in v",   "fNclustV_goodADC" },
+    { "goodADCclust.clustv_istriplo", "Good-ADC v cluster lowest strip", "fVclusters_goodADC.istriplo" },
+    { "goodADCclust.clustv_istripmax", "Good-ADC v cluster maximum strip", "fVclusters_goodADC.istripmax" },
+    //{ "clust.nclustv_tot", "Total number of V clusters found in total active area", "fNclustV_total" },
+    { "goodADCclust.clustv_strips",   "Good-ADC v clusters strip multiplicity",   "fVclusters_goodADC.nstrips" },
+    { "goodADCclust.clustv_pos",   "Good-ADC v clusters position",   "fVclusters_goodADC.hitpos_mean" },
+    { "goodADCclust.clustv_adc",   "Good-ADC v clusters adc sum",   "fVclusters_goodADC.clusterADCsum" },
+    //{ "goodADCclust.clustv_time",   "Good-ADC v clusters time",   "fVclusters_goodADC.t_mean" },
+    { nullptr },
+  };
+
+  ret = DefineVarsFromList( vargoodADCclust, mode );
+
+  if( ret != kOK )
+    return ret;
+
+  RVarDef vargoodADChits[] = {
+    { "goodADChit.nhits2d",   "Number of good-ADC 2d hits",   "fN2Dhits_goodADC" },
+    { "goodADChit.hitx",   "local X coordinate of hit",   "fHits_goodADC.xhit" },
+    { "goodADChit.hity",   "local Y coordinate of hit",   "fHits_goodADC.yhit" },
+    { "goodADChit.hitxg",   "transport X coordinate of hit",   "fHits_goodADC.xghit" },
+    { "goodADChit.hityg",   "transport Y coordinate of hit",   "fHits_goodADC.yghit" },
+    { "goodADChit.hitADCasym",   "hit ADC asymmetry (ADCU-ADCV)/2",   "fHits_goodADC.ADCasym" },
+    { "goodADChit.hitADCavg",  "(ADCU+ADCV)/2", "fHits_goodADC.Ehit" },
+    //{ "hit.hitTdiff",   "hit time difference (u-v)",   "fHits.tdiff" },
+    //{ "hit.hitTavg",   "average time of 2D hit", "fHits.thitcorr" },
+    { "goodADChit.hit_iuclust", "index in u cluster array", "fHits_goodADC.iuclust" },
+    { "goodADChit.hit_ivclust", "index in v cluster array", "fHits_goodADC.ivclust" },
+    { "goodADChit.ontrack", "hit is on track", "fHits.ontrack" },
+    { "goodADChit.goodADC_ADCavg", "(goodADCU+goodADCV)/2", "fHits_goodADC.goodADC_Ehit"},
+    { nullptr },
+  };
+
+  ret = DefineVarsFromList( vargoodADChits, mode );
   
   if( ret != kOK )
     return ret;
@@ -1630,7 +1687,9 @@ void SBSGEMModule::Clear( Option_t* opt){ //we will want to clear out many more 
   fNstrips_hitV = 0;
   fNstrips_hitU_neg = 0;
   fNstrips_hitV_neg = 0;
+  fNstrips_hit_goodADC = 0;
   fNdecoded_ADCsamples = 0;
+  fNdecoded_goodADCsamples = 0;
   fIsDecoded = false;
 
   fClustering1DIsDone = false;
@@ -1663,6 +1722,14 @@ void SBSGEMModule::Clear( Option_t* opt){ //we will want to clear out many more 
   fN2Dhits_total = 0;
   //similar here:
   fHits.clear();
+
+  // good-ADC cleanup:
+  fNclustU_goodADC = 0;
+  fNclustV_goodADC = 0;
+  fUclusters_goodADC.clear();
+  fVclusters_goodADC.clear();
+  fN2Dhits_goodADC = 0;
+  fHits_goodADC.clear();
 
   fTrigTime = 0.0;
   
@@ -1717,6 +1784,8 @@ Int_t   SBSGEMModule::Decode( const THaEvData& evdata ){
   fNstrips_hitV = 0;
   fNstrips_hitU_neg = 0;
   fNstrips_hitV_neg = 0;
+
+  fNstrips_hit_goodADC = 0;
   
   //UInt_t MAXNSAMP_PER_APV = fN_APV25_CHAN * fN_MPD_TIME_SAMP;
 
@@ -1731,6 +1800,7 @@ Int_t   SBSGEMModule::Decode( const THaEvData& evdata ){
   vector<Int_t> &rawADC_nopedsub = fRawADC_nopedsub_APV;
   vector<Double_t> &pedsubADC = fPedSubADC_APV; //ped-subtracted, not necessarily common-mode subtracted
   vector<Double_t> &commonModeSubtractedADC = fCommonModeSubtractedADC_APV;
+  vector<Int_t> &goodADC = fGoodADC_APV; // Only relevant for MC data. ADC samples from the primary particle.
 
   
   
@@ -1854,6 +1924,9 @@ Int_t   SBSGEMModule::Decode( const THaEvData& evdata ){
 	  break;
 	}
       }
+    } else if( !fIsMC ){
+      std::cout << "Warning in SBSGEMModule::Decode for module " << GetName()
+		<< ": CM flags missing!" << std::endl;
     }
 
     
@@ -1908,8 +1981,8 @@ Int_t   SBSGEMModule::Decode( const THaEvData& evdata ){
       //if( chan != effChan ) continue; // 
 
     if( fIsMC ) {
-      CM_ENABLED = true;
-      BUILD_ALL_SAMPLES = false;
+      CM_ENABLED = fCommonModeFlag != 0 && fCommonModeFlag != 1 && !fPedestalMode; //true; --> Commented out by ADR for 'full r/o' digitized data replay.
+      BUILD_ALL_SAMPLES = !fOnlineZeroSuppression && !CM_ENABLED; //false; --> Commented out by ADR for 'full r/o' digitized data replay.
     }
 
     //Let's see if we can actually decode the MPD debug headers:
@@ -2042,6 +2115,10 @@ Int_t   SBSGEMModule::Decode( const THaEvData& evdata ){
 	Strip[iraw] = GetStripNumber( strip, it->pos, it->invert );
 
 	rawADC[iraw] = ADC;
+  goodADC[iraw] = ADC_good;
+	// if(nsamp>128*6){
+	//   cout << " Det: " << GetName() << ", " << GetParent()->GetName() << " GEM decode: iraw " << iraw << " strip " << strip << " samp " << isamp << " raw adc " <<  decoded_rawADC << " adc " <<  ADC << " adc good? " << ADC_good << endl;
+	// }
 	//cout << GetParent()->GetName() << endl;
 	//if(strcmp(GetParent()->GetName(), "gemFT")==0)cout << "GEM decode: iraw " << iraw << " strip " << strip << " samp " << isamp << " raw adc " <<  decoded_rawADC << " adc " <<  ADC << " adc good? " << ADC_good << endl;
 	
@@ -2049,7 +2126,8 @@ Int_t   SBSGEMModule::Decode( const THaEvData& evdata ){
 
 	rawADC_nopedsub[iraw] = ADC;
 	
-	if( fPedSubFlag != 0 ){ //ped subtraction online; add pedestal back in to the "nopedsub" value:
+	if( fPedSubFlag != 0 && !fIsMC ){ //ped subtraction online; add pedestal back in to the "nopedsub" value.
+  // AND don't do it for MC because we are not adding pedestal offsets in digitization. ADR on 2/17/2026.
 	  rawADC_nopedsub[iraw] = Int_t(ADC +  ped);
 	}
 
@@ -2074,6 +2152,8 @@ Int_t   SBSGEMModule::Decode( const THaEvData& evdata ){
 	  ped = 0.0; //If this is true then the pedestal was DEFINITELY always calculated online:
 	  //rawADC[iraw] += fCM_online[isamp] (not yet sure if we want to add back the online-CM) ;
 	}
+
+  if ( fIsMC && fPedSubFlag != 0 ) ped = 0.0; // Tesing: digitization with 'online' CM correction and ZS applied. ADR.
 	  
 	pedsubADC[iraw] = double(ADC) - ped;
 	commonModeSubtractedADC[iraw] = double(ADC) - ped; 
@@ -2107,6 +2187,7 @@ Int_t   SBSGEMModule::Decode( const THaEvData& evdata ){
 
 	    if( ngood < fCommonModeMinStripsInRange ){
 	      goodCM = false; //we'll require good common-mode on all six time samples to keep this APV's data for tracking analysis
+        if ( fIsMC ) goodCM = true; // TEST !!! ADR
 	    }
 	    
 	    //moved common-mode calculation to its own function:
@@ -2294,7 +2375,7 @@ Int_t   SBSGEMModule::Decode( const THaEvData& evdata ){
 
 	      //std::cout << "Attempting common-mode correction for full-readout event sample " << isamp << "...";
 	      
-	      double Correction = GetCommonModeCorrection( isamp, *it, ngoodhits, fN_APV25_CHAN, true, 0 );
+	      double Correction = GetCommonModeCorrection( isamp, *it, ngoodhits, fN_APV25_CHAN, true );
 
 	      double bias = fCM_online[isamp] - Correction - commonMode[isamp];
 
@@ -2368,7 +2449,7 @@ Int_t   SBSGEMModule::Decode( const THaEvData& evdata ){
 
 	  //std::cout << "Attempting common-mode correction for online zero-suppressed event sample " << isamp << "...";
 	  
-	  CommonModeCorrection[isamp] = GetCommonModeCorrection( isamp, *it, ngood, nhitstemp, false, 1 );
+	  CommonModeCorrection[isamp] = GetCommonModeCorrection( isamp, *it, ngood, nhitstemp );
 
 	  if( CommonModeCorrection[isamp] != 0.0 ){ //if we are applying a correction, correct it for bias:
 	    UInt_t iAPV = it->pos;
@@ -2440,9 +2521,11 @@ Int_t   SBSGEMModule::Decode( const THaEvData& evdata ){
 	std::vector<double> ADCtemp(fN_MPD_TIME_SAMP);
 	std::vector<int> rawADCtemp(fN_MPD_TIME_SAMP);
 	std::vector<Double_t> DeconvADCtemp(fN_MPD_TIME_SAMP,0.0);
+  std::vector<int> goodADCtemp(fN_MPD_TIME_SAMP);
 	
 	//sums over time samples
 	double ADCsum_temp = 0.0;
+  double goodADCsum_temp = 0.0; // MC only.
 	double maxADC = 0.0;
 	double minADC = 10000.0;  //Negative pulse
 	Int_t iSampMax = -1;
@@ -2499,6 +2582,7 @@ Int_t   SBSGEMModule::Decode( const THaEvData& evdata ){
 	  //rawADCtemp[adc_samp] = RawADC; //raw only
 
 	  rawADCtemp[adc_samp] = rawADC[iraw];
+    goodADCtemp[adc_samp]  = goodADC[iraw];
 	  
 	  //The following value already has pedestal and common-mode subtracted (if applicable):
 	  double ADCvalue = commonModeSubtractedADC[iraw]; //zero-suppress BEFORE we apply gain correction
@@ -2513,6 +2597,7 @@ Int_t   SBSGEMModule::Decode( const THaEvData& evdata ){
 	  // 					 chan, isamp++) - fPedestal[strip];
 
 	  ADCsum_temp += ADCvalue;
+    goodADCsum_temp += goodADCtemp[adc_samp];
 	  //cout << ADCvalue << " "<< endl;
 	  if( iSampMax < 0 || ADCvalue > maxADC ){
 	    maxADC = ADCvalue;
@@ -2981,6 +3066,38 @@ Int_t   SBSGEMModule::Decode( const THaEvData& evdata ){
 	  
 	} //check if passed zero suppression cuts
 
+
+  /////// GOOD-ADC filling. Only relevant for MC data and if the good-ADC analysis is requested (to be implemented).
+  if ( fIsMC  && (!fZeroSuppress ||
+     ( ADCsum_temp/double(fN_MPD_TIME_SAMP) > fZeroSuppressRMS*rmstemp )) && 
+     goodADCsum_temp/double(fN_MPD_TIME_SAMP) > fZeroSuppressRMS*rmstemp ){
+
+    fStrip_goodADC[fNstrips_hit_goodADC] = strip;
+    fAxis_goodADC[fNstrips_hit_goodADC] = axis;
+    fStripRaw_goodADC[fNstrips_hit_goodADC] = rawStrip[fN_MPD_TIME_SAMP * istrip];
+    fKeepStrip_goodADC[fNstrips_hit_goodADC] = true;
+
+    for ( Int_t isamp=0; isamp<fN_MPD_TIME_SAMP; isamp++ ){
+
+      fGoodADCsamples[fNstrips_hit_goodADC][isamp] = goodADCtemp[isamp];
+      fGoodADCsamples1D[isamp + fN_MPD_TIME_SAMP * fNstrips_hit_goodADC] = goodADCtemp[isamp];
+    }
+
+    fGoodADCsums[fNstrips_hit_goodADC] = goodADCsum_temp;
+    fStripGoodADCavg[fNstrips_hit_goodADC] = goodADCsum_temp/double(fN_MPD_TIME_SAMP);
+    
+    Int_t isU = (axis == SBSGEM::kUaxis) ? 1 : 0;
+    Int_t isV = (axis == SBSGEM::kVaxis) ? 1 : 0;
+
+    fStripIsU_goodADC[fNstrips_hit_goodADC] = isU;
+    fStripIsV_goodADC[fNstrips_hit_goodADC] = isV;
+
+    // fStripUonTrack_goodADC[fNstrips_hit_goodADC] = 0;
+    // fStripVonTrack_goodADC[fNstrips_hit_goodADC] = 0;
+    
+    fNstrips_hit_goodADC++;
+  } // end if MC and good-ADC analysis requested and passed zero-suppresion.
+
 	/////// Negative pulse study, This is an exact copy of the loop above but instead stores the negative ADC info. "Keep" is set
 	/////// to false regardless so these strips will not be used for any of the normal clustering and tracking algorithms. They 
 	/////// are differentiated from positive strips by fStripIsNeg.
@@ -3164,7 +3281,7 @@ Int_t   SBSGEMModule::Decode( const THaEvData& evdata ){
   } //end loop on decode map entries for this module
 
   fNdecoded_ADCsamples = fNstrips_hit * fN_MPD_TIME_SAMP;
-  
+  fNdecoded_goodADCsamples = fNstrips_hit_goodADC * fN_MPD_TIME_SAMP;
   //We will want to resize the 
 
   //resize all the "decoded strip" arrays to the actual number of fired strips:
@@ -3628,29 +3745,24 @@ bool SBSGEMModule::BuildMLHitCandidates(
     SBSGEMMLHitCandidate candidate;
 
 
-    candidate.blob_id =
-      blob.blob_id;
+    candidate.blob_id = blob.blob_id;
 
-    candidate.u_strip =
-      ustrip;
+    candidate.u_strip = ustrip;
+    candidate.v_strip = vstrip;
+ 
+    candidate.area = blob.area;
 
-    candidate.v_strip =
-      vstrip;
+    candidate.real_area = blob.real_area;
 
-    candidate.area =
-      blob.area;
-
-    candidate.real_area =
-      blob.real_area;
-
+    candidate.u_strips = blob.u_strips;
+    candidate.v_strips = blob.v_strips;
 
     // ==========================================================
     // Convert physical strip IDs to strip-center coordinates.
     //
     // Same SBS convention:
     //
-    // position =
-    //   (strip + 0.5 - 0.5*Nstrips)*pitch + offset
+    // position = (strip + 0.5 - 0.5*Nstrips)*pitch + offset47
     // ==========================================================
 
     candidate.u =
@@ -3767,1253 +3879,1000 @@ bool SBSGEMModule::BuildMLHitCandidates(
   return true;
 }
 
+// 1D cluster formation using the ML predicted blob.
+// 
+
+bool SBSGEMModule::make_cluster_1D_ML( const SBSGEMMLBlob& blob, SBSGEM::GEMaxis_t axis, sbsgemcluster_t& clusttemp ){
+
+  // UShort_t maxsep = ( axis == SBSGEM::kUaxis ) ? fMaxNeighborsU_totalcharge : fMaxNeighborsV_totalcharge;
+  // UShort_t maxsepcoord = ( axis == SBSGEM::kUaxis ) ? fMaxNeighborsU_hitpos : fMaxNeighborsV_hitpos;
+  // UInt_t Nstrips = ( axis == SBSGEM::kUaxis ) ? fNstripsU : fNstripsV;
+  // Double_t pitch = ( axis == SBSGEM::kUaxis ) ? fUStripPitch : fVStripPitch;
+  // Double_t offset = (axis == SBSGEM::kUaxis) ? fUStripOffset : fVStripOffset;
+
+  // std::vector<sbsgemcluster_t> &clusters = (axis == SBSGEM::kUaxis) ? fUclusters : fVclusters;
+  // UInt_t &nclust = (axis == SBSGEM::kUaxis) ? fNclustU : fNclustV;
+  
+  // nclust = 0;
+  // clusters.clear();
+
+  // std::set<UShort_t> striplist; //sorted list of strips for 1D clustering.
+  // std::map<UShort_t, UInt_t> hitindex; //key = strip ID, mapped value = index in decoded hit array, needed to access the other information efficiently:
+  // std::map<UShort_t, Double_t> ADC_strip; // These are the (configuration-dependent) quantities we use for clustering.
+
+  // for ( int ihit=0; ihit < fNstrips_hit; ihit++ ){
+
+  //   if ( fAxis[ihit] == axis ){ 
+
+  //     bool newstrip = (striplist.insert( fStrip[ihit] )).second;
+
+  //     if ( newstrip ){ // should always be true:
+  //       hitindex[fStrip[ihit]] = ihit;
+
+  //       // Do clustering using sums of ADC values over all time samples similar to the regular 1D clustering method.
+  //       ADC_strip[fStrip[ihit]] = fADCsums[ihit];        
+  //     }      
+  //   }
+  // }// End loop over hits.
+
+  // clusters.resize(  candidates.size() ); // Resize the cluster array to the number of ML candidates.
+
+  // // Now loop over the ML candidates and form <U/V> clusters based on the predicted blobs. //
+  // for ( const auto& candidate : candidates ){
+
+  //   sbsgemcluster_t clusttemp;
+  //   clusttemp.nstrips = ( axis == SBSGEM::kUaxis ) ? candidate.u_strips.size() : candidate.v_strips.size();
+  //   clusttemp.istriplo = ( axis == SBSGEM::kUaxis ) ? candidate.u_strips.front() : candidate.v_strips.front();
+  //   clusttemp.istriphi = ( axis == SBSGEM::kUaxis ) ? candidate.u_strips.back() : candidate.v_strips.back();
+    
+  //   const auto& strips = ( axis == SBSGEM::kUaxis ) ? candidate.u_strips : candidate.v_strips;
+  //   int stripmax = -1;    
+  //   // Find the strip with the maximum <U/V> ADC sum within the candidate blob.
+  //   for ( const auto& strip : strips ){
+
+  //     if ( ADC_strip.find(strip) != ADC_strip.end() ){
+
+  //       if ( stripmax == -1 || ADC_strip[strip] > ADC_strip[stripmax] ){
+  //         stripmax = strip;
+  //       }
+  //     }
+  //   }
+
+  //   clusttemp.istripmax = stripmax;
+
+  //   clusttemp.ADCsamples.resize(fN_MPD_TIME_SAMP);
+  //   clusttemp.DeconvADCsamples.resize(fN_MPD_TIME_SAMP, 0.0);
+  //   clusttemp.stripADCsum.clear();
+  //   clusttemp.DeconvADCsum.clear();
+  //   clusttemp.hitindex.clear();
+  //   clusttemp.rawstrip = fStripRaw[hitindex[stripmax]];
+  //   clusttemp.rawMPD = fStripMPD[hitindex[stripmax]];
+  //   clusttemp.rawAPV = fStripADC_ID[hitindex[stripmax]];
+  //   clusttemp.ontrack = false;
+  //   clusttemp.keep = true; // Mark the cluster as "keep" since it is based on the ML prediction.
+
+  //   for ( int isamp=0; isamp<fN_MPD_TIME_SAMP; isamp++ ){ //initialize cluster-summed ADC samples to zero:
+  //     clusttemp.ADCsamples[isamp] = 0.0;
+  //     clusttemp.DeconvADCsamples[isamp] = 0.0;
+  //   }
+
+  //   double ADCmax = ADC_strip[stripmax];
+  //   double sumx = 0.0, sumx2 = 0.0, sumADC = 0.0, sumt = 0.0, sumt2 = 0.0;
+  //   double sumwx = 0.0; 
+
+  //   for ( int istrip=clusttemp.istriplo; istrip<=clusttemp.istriphi; istrip++ ){
+
+  //     double sumweight = ADCmax/( 1.0 + pow((stripmax-istrip)*pitch/fSigma_hitshape, 2) );
+  //     double maxweight = sumweight;
+
+  //     for ( int jstrip=istrip-maxsep; jstrip<=istrip+maxsep; jstrip++ ){
+  //       if ( strips.find( jstrip ) != strips.end() && jstrip != stripmax ){
+  //         sumweight += ADC_strip[jstrip]/( 1.0 + pow((jstrip-istrip)*pitch/fSigma_hitshape, 2) );
+  //       }
+  //     }
+
+  //     double hitpos = (istrip + 0.5  -0.5*Nstrips) * pitch + offset; 
+  //     double ADCstrip = ADC_strip[istrip];
+
+  //     for ( int  isamp=0; isamp<fN_MPD_TIME_SAMP; isamp++){
+  //       clusttemp.ADCsamples[isamp] += fADCsamples[hitindex[istrip]][isamp];
+  //     }
+
+  //     clusttemp.stripADCsum.push_back( fADCsums[hitindex[istrip]] );
+  //     clusttemp.hitindex.push_back( hitindex[istrip] );
+
+  //     sumADC += fADCsums[hitindex[istrip]];     
+
+  //     if ( std::abs( istrip - stripmax ) <= std::max(UShort_t(1),std::min(maxsepcoord,maxsep)) ){
+  //       sumx += hitpos * ADCstrip;
+  //       sumx2 += pow(hitpos,2) * ADCstrip;
+  //       sumwx += ADCstrip;
+  //     }
+  //   }
+
+  //   clusttemp.isampmax = 0; 
+  //   double maxADC = 0.0;
+
+  //   for( int isamp=0; isamp<fN_MPD_TIME_SAMP; isamp++ ){
+  //     if( isamp == 0 || clusttemp.ADCsamples[isamp] > maxADC ){
+  //       maxADC = clusttemp.ADCsamples[isamp];
+  //       clusttemp.isampmax = isamp;
+  //     }
+  //   }
+
+  //   clusttemp.hitpos_mean = sumx / sumwx;
+  //   clusttemp.hitpos_sigma = sqrt( sumx2/sumwx - pow(clusttemp.hitpos_mean,2) );
+  //   clusttemp.clusterADCsum = sumADC;    
+  //   FitClusterTime( clusttemp );
+  //   clusttemp.keep = true;
+
+  //   clusters[nclust] = clusttemp;
+  //   nclust++;
+  // } 
+
+  // Leave a deterministic empty result on failure.
+  clusttemp = sbsgemcluster_t{};
+
+  if( axis != SBSGEM::kUaxis && axis != SBSGEM::kVaxis ) return false;  
+
+  //if( input_strips.empty() ) return false;
+
+  const UInt_t number_of_axis_strips = axis == SBSGEM::kUaxis ? fNstripsU : fNstripsV;
+  const Double_t pitch = axis == SBSGEM::kUaxis ? fUStripPitch : fVStripPitch;
+  const Double_t offset = axis == SBSGEM::kUaxis ? fUStripOffset : fVStripOffset;
+
+  // Work with a sorted, unique copy.
+  std::vector<int> strips =  axis == SBSGEM::kUaxis ? blob.u_strips : blob.v_strips; //input_strips;
+  if ( strips.empty() ) return false;
+
+  std::sort( strips.begin(), strips.end() );
+
+  strips.erase( std::unique(strips.begin(), strips.end() ), strips.end() );
+
+  if( strips.empty() ) return false;
+
+  // Map physical strip number to its event-local decoded-hit index.
+  std::map<int, UInt_t> decoded_hitindex;
+
+  for( int ihit = 0; ihit < fNstrips_hit;ihit++ ){
+    
+    if( fAxis[ihit] != axis ) continue;
+
+    const int strip = static_cast<int>(fStrip[ihit]);
+
+    // Keep the first decoded occurrence, matching the behavior
+    // of conventional clustering.
+    decoded_hitindex.emplace( strip, static_cast<UInt_t>(ihit) );
+  }
+
+  // Validate bounds, continuity, decoded-strip availability,
+  // and waveform dimensions.
+  for( std::size_t i = 0; i < strips.size(); i++ ){
+    
+    const int strip = strips[i];
+
+    if( strip < 0 || strip >= static_cast<int>( number_of_axis_strips ) ) return false;
+    
+    if( i > 0 && strip != strips[i - 1] + 1 ) return false;
+
+    const auto hit_it = decoded_hitindex.find(strip);
+
+    if( hit_it == decoded_hitindex.end() ) return false;
+
+    const UInt_t ihit = hit_it->second;
+
+    if( fADCsamples[ihit].size() < static_cast<std::size_t>(fN_MPD_TIME_SAMP) 
+        || fADCsamples_deconv[ihit].size() < static_cast<std::size_t>( fN_MPD_TIME_SAMP )
+    ){
+      return false;
+    }
+  }
+
+  // Find the decoded strip with the largest regular ADC sum.
+  int stripmax = -1;
+
+  double maximum_strip_adc =  std::numeric_limits<double>::lowest();
+
+  for( int strip : strips ){
+
+    const UInt_t ihit = decoded_hitindex.at(strip);
+
+    const double adc = fADCsums[ihit];
+
+    if( stripmax < 0 || adc > maximum_strip_adc ){
+      stripmax = strip;
+      maximum_strip_adc = adc;
+    }
+  }
+
+  if( stripmax < 0 ) return false;
+
+  const UInt_t maximum_hitindex = decoded_hitindex.at(stripmax);
+
+  clusttemp.nstrips = static_cast<UInt_t>(strips.size());
+
+  clusttemp.istriplo = static_cast<UInt_t>(strips.front());
+
+  clusttemp.istriphi = static_cast<UInt_t>(strips.back());
+
+  clusttemp.istripmax = static_cast<UInt_t>(stripmax);
+
+  clusttemp.rawstrip = fStripRaw[maximum_hitindex];
+
+  clusttemp.rawMPD = fStripMPD[maximum_hitindex];
+
+  clusttemp.rawAPV = fStripADC_ID[maximum_hitindex];
+
+  clusttemp.keep = true;
+  clusttemp.ontrack = false;
+  clusttemp.isneg = false;
+  clusttemp.isnegontrack = false;
+
+  clusttemp.uTScorr = -1000.0;
+  clusttemp.wTScorr = -1000.0;
+
+  clusttemp.ADCsamples.assign( fN_MPD_TIME_SAMP, 0.0 );
+
+  clusttemp.DeconvADCsamples.assign( fN_MPD_TIME_SAMP, 0.0 );
+
+  clusttemp.stripADCsum.clear();
+  clusttemp.DeconvADCsum.clear();
+  clusttemp.hitindex.clear();
+
+  clusttemp.stripADCsum.reserve( strips.size() );
+
+  clusttemp.DeconvADCsum.reserve( strips.size() );
+
+  clusttemp.hitindex.reserve( strips.size() );
+
+  /*
+   * Determine whether positive ADC weighting is possible.
+   *
+   * If every strip has a nonpositive ADC sum, use uniform
+   * weights for position and timing rather than producing a
+   * division by zero or rejecting an otherwise valid ML blob.
+   */
+  double total_positive_weight = 0.0;
+
+  for( int strip : strips ){
+
+    const UInt_t ihit = decoded_hitindex.at(strip);
+
+    total_positive_weight += std::max( 0.0, static_cast<double>(fADCsums[ihit]) );
+  }
+
+  double total_positive_probability = 0.0;
+  std::map<int, double> probability_by_strip;
+
+  for ( const auto cell : blob.cells ){
+
+    total_positive_probability += std::max( 0.0, static_cast<double>(cell.probability) );  
+
+    const int strip = ( axis == SBSGEM::kUaxis ) ? cell.u_strip : cell.v_strip;
+    probability_by_strip[strip] += std::max( 0.0, static_cast<double>(cell.probability) );
+  }
+
+  const bool use_adc_weights = total_positive_weight > 0.0;
+
+  const bool use_probability_weights = total_positive_probability > 0.0;
+
+  double sum_adc = 0.0;
+  double sum_adc_deconv = 0.0;
+
+  double sum_x = 0.0;
+  double sum_x2 = 0.0;
+  double sum_weight = 0.0;
+
+  double sum_time = 0.0;
+  double sum_time2 = 0.0;
+  double sum_time_deconv = 0.0;
+
+  double sum_prob = 0.0;
+  double sum_prob_x = 0.0;
+  double sum_prob_x2 = 0.0;
+
+  int icell = 0;
+
+  for( int strip : strips ){
+
+    const UInt_t ihit = decoded_hitindex.at(strip);
+
+    const double strip_adc = fADCsums[ihit];
+
+    const double strip_adc_deconv = fADCsumsDeconv[ihit];
+
+    const double weight = use_adc_weights ? std::max(0.0, strip_adc) : 1.0;
+
+    const double stripORcell_probability = use_probability_weights ? probability_by_strip[strip] : weight;
+
+    const double position = ( static_cast<double>(strip) + 0.5 - 0.5 * static_cast<double>( number_of_axis_strips ) ) * pitch + offset;
+
+    for( int isamp = 0; isamp < fN_MPD_TIME_SAMP; isamp++){
+      clusttemp.ADCsamples[isamp] += fADCsamples[ihit][isamp];
+
+      clusttemp.DeconvADCsamples[isamp] += fADCsamples_deconv[ihit][isamp];
+    }
+
+    clusttemp.stripADCsum.push_back( strip_adc );
+
+    clusttemp.DeconvADCsum.push_back( strip_adc_deconv );
+
+    clusttemp.hitindex.push_back( ihit );
+
+    sum_adc += strip_adc;
+
+    sum_adc_deconv += strip_adc_deconv;
+
+    sum_x += position * stripORcell_probability;
+
+    sum_prob_x += position * stripORcell_probability;
+
+    sum_prob_x2 += position * position * stripORcell_probability;
+
+    sum_x2 += position * position * weight;
+
+    sum_time += fTmean[ihit] * weight;
+
+    sum_time2 += fTmean[ihit] * fTmean[ihit] * weight;
+
+    sum_time_deconv += fTmeanDeconv[ihit] * weight;
+
+    sum_weight += weight;
+
+    sum_prob += stripORcell_probability;
+
+    icell++;
+  }
+
+  if( sum_prob <= 0.0 ) return false;
+
+  clusttemp.clusterADCsum = sum_adc;
+
+  clusttemp.clusterADCsumDeconv = sum_adc_deconv;
+
+  clusttemp.hitpos_mean =  sum_prob_x / sum_prob; //sum_x / sum_weight;
+
+  const double position_variance = std::max( 0.0, sum_prob_x2 / sum_prob - clusttemp.hitpos_mean * clusttemp.hitpos_mean );
+
+  clusttemp.hitpos_sigma = std::sqrt(position_variance);
+
+  clusttemp.t_mean = sum_time / sum_weight;
+
+  const double time_variance = std::max( 0.0, sum_time2 / sum_weight - clusttemp.t_mean * clusttemp.t_mean );
+
+  clusttemp.t_sigma = std::sqrt(time_variance);
+
+  clusttemp.t_mean_deconv = sum_time_deconv / sum_weight;
+
+  /*
+   * Find regular and deconvoluted peak samples and the maximum
+   * adjacent two-sample deconvolution combination.
+   */
+  clusttemp.isampmax = 0;
+  clusttemp.isampmaxDeconv = 0;
+  clusttemp.icombomaxDeconv = 0;
+
+  double maximum_adc_sample = std::numeric_limits<double>::lowest();
+
+  double maximum_deconv_sample = std::numeric_limits<double>::lowest();
+
+  double maximum_deconv_combo = std::numeric_limits<double>::lowest();
+
+  for( int isamp = 0; isamp < fN_MPD_TIME_SAMP; isamp++ ){
+    if( clusttemp.ADCsamples[isamp] > maximum_adc_sample ){
+      maximum_adc_sample = clusttemp.ADCsamples[isamp];
+
+      clusttemp.isampmax = static_cast<UInt_t>(isamp);
+    }
+
+    if( clusttemp.DeconvADCsamples[isamp] > maximum_deconv_sample ){
+      maximum_deconv_sample = clusttemp.DeconvADCsamples[isamp];
+
+      clusttemp.isampmaxDeconv = static_cast<UInt_t>(isamp);
+    }
+
+    double combination = clusttemp.DeconvADCsamples[isamp];
+
+    if( isamp > 0 ){ 
+      combination += clusttemp.DeconvADCsamples[ isamp - 1 ];
+    }
+
+    if( combination > maximum_deconv_combo ){
+      maximum_deconv_combo = combination;
+
+      clusttemp.icombomaxDeconv = static_cast<UInt_t>(isamp);
+    }
+  }
+
+  // Match the conventional handling of the final standalone
+  // deconvoluted sample.
+  const double final_deconv_sample = clusttemp.DeconvADCsamples[ fN_MPD_TIME_SAMP - 1 ];
+
+  if( final_deconv_sample > maximum_deconv_combo ){
+    maximum_deconv_combo = final_deconv_sample;
+
+    clusttemp.icombomaxDeconv = static_cast<UInt_t>( fN_MPD_TIME_SAMP );
+  }
+
+  clusttemp.clusterADCsumDeconvMaxCombo = maximum_deconv_combo;
+
+  FitClusterTime(clusttemp);
+
+  // This calculation divides the sample contents by the
+  // regular cluster ADC sum.
+  if( clusttemp.clusterADCsum > 0.0 ){
+
+    CalcClustTScorr_vs_TrigPhase(
+        clusttemp,
+        axis
+    );
+
+  } else {
+
+    clusttemp.uTScorr = -1000.0;
+    clusttemp.wTScorr = -1000.0;
+  }
+
+  return true;
+}
 
 
+bool SBSGEMModule::make_2Dhit_ML( const UInt_t iu, const UInt_t iv, const SBSGEMMLBlob& blob, sbsgemhit_t& hittemp ){
 
+  if ( fN2Dhits >= fMAX2DHITS ) {
+    std::cout << "Warning in [SBSGEMModule::make_2Dhit_ML()]: good 2D hit candidates exceeded user maximum of " << fMAX2DHITS << " for module " << GetName() << ", 2D hit list truncated" << std::endl;    
+    return false;
+  }
+
+  if( iu >= fUclusters.size() || iv >= fVclusters.size() ) return false;
+  
+  const auto& ucluster = fUclusters[iu];
+  const auto& vcluster = fVclusters[iv];
+
+  hittemp.iuclust = iu;
+  hittemp.ivclust = iv;
+
+  int nsamp_corr = fN_MPD_TIME_SAMP;
+  int firstsamp_corr = 0;
+
+  hittemp.isMLhit = true;
+  hittemp.keep = true;
+  hittemp.highquality = true; // Make ML hits high-quality.
+  hittemp.ontrack = false;
+  hittemp.trackidx = -1;
+
+  hittemp.uhit = ucluster.hitpos_mean; // TO-DO: replace w/ ML blob pos.
+  hittemp.vhit = vcluster.hitpos_mean;
+
+  double pos_maxstripu = ( ucluster.istripmax + 0.5 - 0.5 * static_cast<double>(fNstripsU) ) * fUStripPitch + fUStripOffset;
+  double pos_maxstripv = ( vcluster.istripmax + 0.5 - 0.5 * static_cast<double>(fNstripsV) ) * fVStripPitch + fVStripOffset;
+
+  //"Cluster moments" defined as differences between reconstructed hit position and center of strip with max. signal in the cluster:
+	hittemp.umom = (hittemp.uhit - pos_maxstripu)/fUStripPitch;
+	hittemp.vmom = (hittemp.vhit - pos_maxstripv)/fVStripPitch;
+
+  TVector2 UVtemp(hittemp.uhit,hittemp.vhit);
+	TVector2 XYtemp = UVtoXY( UVtemp );
+
+  hittemp.xhit = XYtemp.X();
+  hittemp.yhit = XYtemp.Y();
+
+  if( IsInActiveArea( hittemp.xhit, hittemp.yhit ) ){
+	  bool passed_any_constraint = false;
+	  for( int icp=0; icp<fxcmin.size(); icp++ ){
+	    if( fxcmin[icp] <= hittemp.xhit && hittemp.xhit <= fxcmax[icp] &&
+	      	fycmin[icp] <= hittemp.yhit && hittemp.yhit <= fycmax[icp] ){
+	        passed_any_constraint = true;	    
+	    }
+	  }
+
+    if ( passed_any_constraint || fxcmin.size() ==0 ){
+
+      hittemp.thit = 0.5 * ( ucluster.t_mean + vcluster.t_mean );
+      hittemp.Ehit = 0.5 * ( ucluster.clusterADCsum + vcluster.clusterADCsum );
+      
+      hittemp.thitcorr = hittemp.thit;
+
+      TVector3 hitpose_global = DetToTrackCoord( hittemp.xhit, hittemp.yhit );
+
+      hittemp.xghit = hitpose_global.X();
+      hittemp.yghit = hitpose_global.Y();
+      hittemp.zghit = hitpose_global.Z();
+
+      hittemp.ADCasym = ( ucluster.clusterADCsum - vcluster.clusterADCsum ) / ( ucluster.clusterADCsum + vcluster.clusterADCsum );
+      
+      hittemp.ADCasymDeconv = ( ucluster.clusterADCsumDeconv - vcluster.clusterADCsumDeconv ) / ( ucluster.clusterADCsumDeconvMaxCombo + vcluster.clusterADCsumDeconvMaxCombo );
+      hittemp.EhitDeconv = 0.5*(  ucluster.clusterADCsumDeconvMaxCombo + vcluster.clusterADCsumDeconvMaxCombo );
+      
+      hittemp.tdiff = ucluster.t_mean - vcluster.t_mean - (fHitTimeMean[0] - fHitTimeMean[1]);
+      hittemp.tdiffDeconv = ucluster.t_mean_deconv - vcluster.t_mean_deconv - (fHitTimeMeanDeconv[0] - fHitTimeMeanDeconv[1]);
+      hittemp.thitDeconv = 0.5 * ( ucluster.t_mean_deconv + vcluster.t_mean_deconv );
+
+      // Calculate the correlation coefficient between the U and V cluster ADC samples.
+      hittemp.corrcoeff_clust = CorrCoeff( nsamp_corr, ucluster.ADCsamples, vcluster.ADCsamples, firstsamp_corr );
+
+      UInt_t ustripidx = ucluster.istripmax - ucluster.istriplo;
+      UInt_t vstripidx = vcluster.istripmax - vcluster.istriplo;
+
+      UInt_t uhitidx = ucluster.hitindex[ustripidx];
+      UInt_t vhitidx = vcluster.hitindex[vstripidx];
+
+      hittemp.corrcoeff_strip = CorrCoeff( nsamp_corr, fADCsamples[uhitidx], fADCsamples[vhitidx], firstsamp_corr );
+
+      hittemp.corrcoeff_clust_deconv = CorrCoeff( nsamp_corr, ucluster.DeconvADCsamples, vcluster.DeconvADCsamples );
+      hittemp.corrcoeff_strip_deconv = CorrCoeff( nsamp_corr, fADCsamples_deconv[uhitidx], fADCsamples_deconv[vhitidx] );
+
+      hittemp.thitFit = 0.5 * ( ucluster.t_mean_fit + vcluster.t_mean_fit );
+      hittemp.tdiffFit = ucluster.t_mean_fit - vcluster.t_mean_fit - (fHitTimeMeanFit[0] - fHitTimeMeanFit[1]);
+
+      double asym = hittemp.ADCasym;
+	    double ccor = hittemp.corrcoeff_clust;
+	    double ADCsum = hittemp.Ehit;
+	    double deltat = hittemp.tdiff;
+	    double thit = hittemp.thit;
+	    double ADC_thresh = fThresholdClusterSum;
+	    double ccor_cut = fCorrCoeffCut;
+	    //Do we want to hard-code the number of sigmas in the "high-quality" designation?
+	    // --> Yes: if we want to make it wider or narrower, we can adjust the sigma
+	    // or the cut value in the database. 
+	    // Go with the larger of 3.5sigma or cut from DB
+	    double dtcut = std::max( 3.5 * fTimeCutUVsigma, fTimeCutUVdiff );
+	    double t0 = 0.5*(fHitTimeMean[0]+fHitTimeMean[1]);
+	    double tcut = 3.5*0.5*(fHitTimeSigma[0]+fHitTimeSigma[1]);
+	  
+	  
+	    if( fClusteringFlag == 1 ){
+	      asym = hittemp.ADCasymDeconv;
+	      ccor = hittemp.corrcoeff_clust_deconv;
+	      ADCsum = hittemp.EhitDeconv;
+	      deltat = hittemp.tdiffDeconv;
+	      thit = hittemp.thitDeconv;
+	      ADC_thresh = fThresholdClusterSumDeconv;
+	      ccor_cut = fCorrCoeffCutDeconv;
+	      dtcut = std::max( 3.5*fTimeCutUVsigmaDeconv, fTimeCutUVdiffDeconv );
+	      t0 = 0.5*(fHitTimeMeanDeconv[0]+fHitTimeMeanDeconv[1]);
+	      tcut = 3.5*0.5*(fHitTimeSigmaDeconv[0]+fHitTimeSigmaDeconv[1]);
+	    }
+
+	    if( fClusteringFlag == 0 && fUseStripTimingCuts == 2 ){
+	      thit = hittemp.thitFit;
+	      t0 = 0.5*(fHitTimeMeanFit[0]+fHitTimeMeanFit[1]);
+	      dtcut = std::max( 3.5*fTimeCutUVsigmaFit, fTimeCutUVdiffFit );
+	      tcut = 3.5*0.5*(fHitTimeSigmaFit[0]+fHitTimeSigmaFit[1]);
+	    }
+
+	    double asymcut = std::max( 4.5*fADCasymSigma, fADCasymCut );
+	  
+      // Let's keep the ML hits as high-quality for now.
+	    // hittemp.highquality = fabs(asym) <= asymcut &&
+	    //   fUclusters[iu].nstrips > 1 && fVclusters[iv].nstrips > 1 &&
+	    //   ADCsum >= ADC_thresh && ccor >= ccor_cut &&
+	    //   fabs(deltat)<=dtcut && fabs(thit-t0)<=tcut;
+
+	    hittemp.thitcorr = thit - t0;
+      
+      fN2Dhits++;
+      return true;
+    }
+    else{
+      hittemp.keep = false;
+      hittemp.highquality = false;
+      return false;
+    }
+  }
+  else{
+    hittemp.keep = false;
+    hittemp.highquality = false;
+    return false;
+  }
+
+  // hittemp.x = ( ucluster.hitpos_mean + vcluster.hitpos_mean ) / 2.0;
+  // hittemp.y = ( ucluster.hitpos_mean - vcluster.hitpos_mean ) / 2.0;
+
+  // hittemp.t_mean = ( ucluster.t_mean + vcluster.t_mean ) / 2.0;
+  // hittemp.t_sigma = std::sqrt( std::pow(ucluster.t_sigma,2) + std::pow(vcluster.t_sigma,2) );
+
+  // hittemp.t_mean_deconv = ( ucluster.t_mean_deconv + vcluster.t_mean_deconv ) / 2.0;
+
+  // hittemp.clusterADCsum = ucluster.clusterADCsum + vcluster.clusterADCsum;
+
+  // hittemp.clusterADCsumDeconv = ucluster.clusterADCsumDeconv + vcluster.clusterADCsumDeconv;
+
+  // hittemp.isneg = false;
+  // hittemp.isnegontrack = false;
+  
+  // // Check that the reconstructed X/Y position is inside the active area and at least one of the defined X/Y ROIs.
+  // hittemp.inside_active_area = IsInActiveArea( hittemp.x, hittemp.y );
+
+  // hittemp.inside_roi = false;
+  // hittemp.roi_index = -1;
+
+  // if( hittemp.inside_active_area ){
+
+  //   for( std::size_t ic = 0; ic < fxcmin.size(); ic++ ){
+
+  //     if(
+  //       fxcmin[ic] <= hittemp.x &&
+  //       hittemp.x <= fxcmax[ic] &&
+  //       fycmin[ic] <= hittemp.y &&
+  //       hittemp.y <= fycmax[ic]
+  //     ){
+
+  //       hittemp.inside_roi = true;
+
+  //       hittemp.roi_index =
+  //         static_cast<int>(ic);
+
+  //       break;
+  //     }
+  //   }
+  // }
+
+  // // Final acceptance for this stage.
+  // return hittemp.inside_active_area && hittemp.inside_roi;
+}
+
+
+bool SBSGEMModule::Make1DClustersAnd2DHitsFromMLblobs( const std::vector<SBSGEMMLBlob>& blobs ){
+
+  fUclusters.clear();
+  fVclusters.clear();
+  fHits.clear();
+
+  // The following should already be 0 but setting them to 0 to be explicit.
+  fNclustU = 0;
+  fNclustV = 0;
+  fN2Dhits = 0;
+  fN2Dhits_total = 0;
+
+  for( const auto& blob : blobs ){
+
+    sbsgemcluster_t uclustertemp{};
+    sbsgemcluster_t vclustertemp{};
+
+    if( !make_cluster_1D_ML( blob, SBSGEM::kUaxis, uclustertemp ) ) continue;
+    
+    if( !make_cluster_1D_ML( blob, SBSGEM::kVaxis, vclustertemp ) ) continue;
+
+    const UInt_t iu = fUclusters.size();
+    const UInt_t iv = fVclusters.size();
+
+    fUclusters.push_back(uclustertemp);
+    fVclusters.push_back(vclustertemp);
+
+    sbsgemhit_t hittemp{};
+
+    if( !make_2Dhit_ML( iu, iv, blob, hittemp ) ){
+      // Remove clusters if rejected, or postpone insertion
+      // until after geometry validation.
+      fUclusters.pop_back();
+      fVclusters.pop_back();
+      continue;
+    }
+
+    fHits.push_back(hittemp);
+  }
+
+  fNclustU = fUclusters.size();
+  fNclustV = fVclusters.size();
+  fNclustU_pos = fNclustU;
+  fNclustV_pos = fNclustV;
+  fN2Dhits = fHits.size();
+  fN2Dhits_total = fN2Dhits;
+
+  fClustering1DIsDone = true;
+
+  if ( fN2Dhits_total > 0 ) return true;
+  else return false;  
+}
 
 
 
 void SBSGEMModule::find_2Dhits(){
 
-  // // ============================================================
-  // // TEMPORARY ROI DIAGNOSTIC FOR ML DEPLOYMENT
-  // // Only runs for module(s) where ML is enabled.
-  // // Does NOT modify reconstruction.
-  // // ============================================================
-
-  // if( fUseMLHitFinder ){
-
-  //   static unsigned int ml_roi_debug_call = 0;
-  //   ml_roi_debug_call++;
-
-  //   // Limit output so a long replay does not flood the terminal.
-  //   if( ml_roi_debug_call <= 30 ){
-
-  //     std::cout
-  //       << "\n============================================================\n"
-  //       << "[ML ROI DEBUG::find_2Dhits]\n"
-  //       << "  call                  = " << ml_roi_debug_call << "\n"
-  //       << "  module                = "
-  //       << GetParent()->GetName() << "." << GetName() << "\n"
-  //       << "  fIsDecoded            = " << fIsDecoded << "\n"
-  //       << "  fNstrips_hit          = " << fNstrips_hit << "\n"
-  //       << "  fNstrips_hitU         = " << fNstrips_hitU << "\n"
-  //       << "  fNstrips_hitV         = " << fNstrips_hitV << "\n"
-  //       << "  fStoreAll1Dclusters   = " << fStoreAll1Dclusters << "\n"
-  //       << "  number of constraints = " << fxcmin.size()
-  //       << std::endl;
-
-
-  //     // --------------------------------------------------------
-  //     // Check consistency of the four constraint arrays
-  //     // --------------------------------------------------------
-
-  //     const bool constraint_sizes_ok =
-  //       fxcmin.size() == fxcmax.size() &&
-  //       fxcmin.size() == fycmin.size() &&
-  //       fxcmin.size() == fycmax.size();
-
-
-  //     std::cout
-  //       << "  constraint sizes:\n"
-  //       << "    fxcmin = " << fxcmin.size() << "\n"
-  //       << "    fxcmax = " << fxcmax.size() << "\n"
-  //       << "    fycmin = " << fycmin.size() << "\n"
-  //       << "    fycmax = " << fycmax.size() << "\n"
-  //       << "  sizes consistent = "
-  //       << constraint_sizes_ok
-  //       << std::endl;
-
-
-  //     if( constraint_sizes_ok && !fxcmin.empty() ){
-
-  //       // ------------------------------------------------------
-  //       // Determine the overall U/V envelope of ALL X/Y ROIs.
-  //       //
-  //       // We transform all four corners of each X/Y rectangle
-  //       // with the existing SBS XYtoUV() method.
-  //       // ------------------------------------------------------
-
-  //       bool first_corner = true;
-
-  //       double umin = 0.0;
-  //       double umax = 0.0;
-  //       double vmin = 0.0;
-  //       double vmax = 0.0;
-
-
-  //       for( std::size_t ic = 0; ic < fxcmin.size(); ic++ ){
-
-  //         std::cout
-  //           << "\n  ROI " << ic << " in local X/Y:\n"
-  //           << "    xmin = " << fxcmin[ic] << "\n"
-  //           << "    xmax = " << fxcmax[ic] << "\n"
-  //           << "    ymin = " << fycmin[ic] << "\n"
-  //           << "    ymax = " << fycmax[ic]
-  //           << std::endl;
-
-
-  //         TVector2 corners[4] = {
-  //           TVector2( fxcmin[ic], fycmin[ic] ),
-  //           TVector2( fxcmin[ic], fycmax[ic] ),
-  //           TVector2( fxcmax[ic], fycmin[ic] ),
-  //           TVector2( fxcmax[ic], fycmax[ic] )
-  //         };
-
-
-  //         for( int icorner = 0; icorner < 4; icorner++ ){
-
-  //           TVector2 UV = XYtoUV( corners[icorner] );
-
-  //           std::cout
-  //             << "      corner " << icorner
-  //             << ": X,Y = "
-  //             << corners[icorner].X() << ", "
-  //             << corners[icorner].Y()
-  //             << "  -> U,V = "
-  //             << UV.X() << ", "
-  //             << UV.Y()
-  //             << std::endl;
-
-
-  //           if( first_corner ){
-
-  //             umin = umax = UV.X();
-  //             vmin = vmax = UV.Y();
-
-  //             first_corner = false;
-
-  //           } else {
-
-  //             umin = std::min( umin, UV.X() );
-  //             umax = std::max( umax, UV.X() );
-
-  //             vmin = std::min( vmin, UV.Y() );
-  //             vmax = std::max( vmax, UV.Y() );
-  //           }
-  //         }
-  //       }
-
-
-  //       std::cout
-  //         << "\n  Overall projected ROI envelope:\n"
-  //         << "    U = [" << umin << ", " << umax << "]\n"
-  //         << "    V = [" << vmin << ", " << vmax << "]"
-  //         << std::endl;
-
-
-  //       // ------------------------------------------------------
-  //       // Check decoded fired strips against the projected ROI.
-  //       //
-  //       // SBS strip center convention:
-  //       //
-  //       // position =
-  //       //   (strip + 0.5 - 0.5*Nstrips)*pitch + offset
-  //       //
-  //       // This is the same coordinate convention used by the
-  //       // existing clustering code.
-  //       // ------------------------------------------------------
-
-  //       unsigned int nU_inside = 0;
-  //       unsigned int nV_inside = 0;
-
-  //       unsigned int nU_outside = 0;
-  //       unsigned int nV_outside = 0;
-
-
-  //       std::vector<UInt_t> Ustrips_inside;
-  //       std::vector<UInt_t> Vstrips_inside;
-
-
-  //       for( int ihit = 0; ihit < fNstrips_hit; ihit++ ){
-
-  //         const UInt_t strip = fStrip[ihit];
-
-
-  //         if( fStripIsU[ihit] ){
-
-  //           const double upos =
-  //             ( strip + 0.5 - 0.5*fNstripsU )
-  //             * fUStripPitch
-  //             + fUStripOffset;
-
-
-  //           if( upos >= umin && upos <= umax ){
-
-  //             nU_inside++;
-  //             Ustrips_inside.push_back( strip );
-
-  //           } else {
-
-  //             nU_outside++;
-  //           }
-  //         }
-
-
-  //         if( fStripIsV[ihit] ){
-
-  //           const double vpos =
-  //             ( strip + 0.5 - 0.5*fNstripsV )
-  //             * fVStripPitch
-  //             + fVStripOffset;
-
-
-  //           if( vpos >= vmin && vpos <= vmax ){
-
-  //             nV_inside++;
-  //             Vstrips_inside.push_back( strip );
-
-  //           } else {
-
-  //             nV_outside++;
-  //           }
-  //         }
-  //       }
-
-
-  //       std::cout
-  //         << "\n  Fired-strip ROI summary:\n"
-  //         << "    U inside projected ROI = "
-  //         << nU_inside << "\n"
-  //         << "    U outside projected ROI = "
-  //         << nU_outside << "\n"
-  //         << "    V inside projected ROI = "
-  //         << nV_inside << "\n"
-  //         << "    V outside projected ROI = "
-  //         << nV_outside
-  //         << std::endl;
-
-
-  //       // ------------------------------------------------------
-  //       // Print first few strip IDs so we can inspect them
-  //       // without dumping hundreds of strips.
-  //       // ------------------------------------------------------
-
-  //       const std::size_t max_print = 20;
-
-
-  //       std::cout
-  //         << "\n  First U strips inside projected ROI:";
-
-  //       for(
-  //         std::size_t i = 0;
-  //         i < Ustrips_inside.size() && i < max_print;
-  //         i++
-  //       ){
-  //         std::cout << " " << Ustrips_inside[i];
-  //       }
-
-  //       if( Ustrips_inside.size() > max_print )
-  //         std::cout << " ...";
-
-  //       std::cout << std::endl;
-
-
-  //       std::cout
-  //         << "  First V strips inside projected ROI:";
-
-  //       for(
-  //         std::size_t i = 0;
-  //         i < Vstrips_inside.size() && i < max_print;
-  //         i++
-  //       ){
-  //         std::cout << " " << Vstrips_inside[i];
-  //       }
-
-  //       if( Vstrips_inside.size() > max_print )
-  //         std::cout << " ...";
-
-  //       std::cout << std::endl;
-
-
-  //     } else if( fxcmin.empty() ){
-
-  //       std::cout
-  //         << "\n  *** NO ROI CONSTRAINT PRESENT IN find_2Dhits() ***"
-  //         << std::endl;
-  //     }
-
-  //     std::cout
-  //       << "============================================================\n"
-  //       << std::endl;
-
-  //   } // first 30 calls
-
-  // } // fUseMLHitFinder
-
-
-
-
-
-
-  // ============================================================
-  // ML path
-  //
-  // Runs alongside conventional SBS reconstruction.
-  // Does not modify conventional clusters/hits.
-  // ============================================================
-
-  if(
-    fUseMLHitFinder &&
-    fMLHitFinderInitialized &&
-    fMLHitFinder
-  ){
+  bool do_ML_hit_finding = fUseMLHitFinder && fMLHitFinderInitialized && fMLHitFinder;
+  bool success_ML_hit_finding = false;
+    
+  if( do_ML_hit_finding ){
 
     std::vector<SBSGEMMLStrip> ml_u_strips;
     std::vector<SBSGEMMLStrip> ml_v_strips;
 
-
-    const bool roi_ok =
-      CollectMLROIStrips(
-        ml_u_strips,
-        ml_v_strips
-      );
-
-
-    // //temp event dumping for debugging, remove later - Bhasitha
-    // static bool dumped_ml_parity_event = false;
-
-    // if( roi_ok && !dumped_ml_parity_event ){
-
-    //   std::ofstream fout("ml_parity_event_input.txt");
-
-    //   if( fout ){
-
-    //     // Format:
-    //     // event_id module_id strip_id adc0 adc1 adc2 adc3 adc4 adc5
-    //     //
-    //     // module_id = 0 -> U
-    //     // module_id = 1 -> V
-
-    //     const int parity_event_id = 0;
-
-    //     for( const auto& s : ml_u_strips ){
-
-    //       fout
-    //         << parity_event_id << " "
-    //         << 0 << " "
-    //         << s.strip_id;
-
-    //       for( int t = 0; t < 6; t++ )
-    //         fout << " " << s.adc[t];
-
-    //       fout << "\n";
-    //     }
-
-    //     for( const auto& s : ml_v_strips ){
-
-    //       fout
-    //         << parity_event_id << " "
-    //         << 1 << " "
-    //         << s.strip_id;
-
-    //       for( int t = 0; t < 6; t++ )
-    //         fout << " " << s.adc[t];
-
-    //       fout << "\n";
-    //     }
-
-    //     fout.close();
-
-    //     std::cout
-    //       << "[ML PARITY] dumped one event to "
-    //       << "ml_parity_event_input.txt"
-    //       << std::endl;
-
-    //     dumped_ml_parity_event = true;
-    //   }
-    // }
+    const bool roi_ok = CollectMLROIStrips( ml_u_strips, ml_v_strips );
+    
     if( roi_ok ){
 
       SBSGEMMLPreprocessor preprocessor;
 
       SBSGEMMLInput ml_input;
 
-
-      const bool build_ok =
-        preprocessor.Build(
-          ml_u_strips,
-          ml_v_strips,
-          ml_input
-        );
-
+      const bool build_ok =  preprocessor.Build( ml_u_strips, ml_v_strips, ml_input );
 
       if( build_ok ){
 
-
-
-// //TEMPORARY EVENT DUMPING FOR DEBUGGING
-//         static bool dumped_ml_preprocessor_parity = false;
-
-//         if( !dumped_ml_preprocessor_parity ){
-
-//           // ----------------------------------------------------------
-//           // x_ids
-//           // ----------------------------------------------------------
-
-//           {
-//             std::ofstream fout("cpp_x_ids.txt");
-
-//             for( const int id : ml_input.x_ids ){
-//               fout << id << "\n";
-//             }
-//           }
-
-
-//           // ----------------------------------------------------------
-//           // y_ids
-//           // ----------------------------------------------------------
-
-//           {
-//             std::ofstream fout("cpp_y_ids.txt");
-
-//             for( const int id : ml_input.y_ids ){
-//               fout << id << "\n";
-//             }
-//           }
-
-
-//           // ----------------------------------------------------------
-//           // x3d
-//           //
-//           // Flat C-order:
-//           // [2,6,H,W]
-//           // ----------------------------------------------------------
-
-//           {
-//             std::ofstream fout("cpp_x3d.txt");
-
-//             fout << std::setprecision(
-//               std::numeric_limits<float>::max_digits10
-//             );
-
-//             for( const float value : ml_input.x3d ){
-//               fout << value << "\n";
-//             }
-//           }
-
-
-//           // ----------------------------------------------------------
-//           // extra
-//           //
-//           // Flat C-order:
-//           // [14,H,W]
-//           // ----------------------------------------------------------
-
-//           {
-//             std::ofstream fout("cpp_extra.txt");
-
-//             fout << std::setprecision(
-//               std::numeric_limits<float>::max_digits10
-//             );
-
-//             for( const float value : ml_input.extra ){
-//               fout << value << "\n";
-//             }
-//           }
-
-
-//           // ----------------------------------------------------------
-//           // valid mask
-//           // ----------------------------------------------------------
-
-//           {
-//             std::ofstream fout("cpp_valid_mask.txt");
-
-//             for(
-//               const unsigned char value :
-//               ml_input.valid_mask
-//             ){
-//               fout
-//                 << static_cast<int>(value)
-//                 << "\n";
-//             }
-//           }
-
-
-//           // ----------------------------------------------------------
-//           // Shape information
-//           // ----------------------------------------------------------
-
-//           {
-//             std::ofstream fout("cpp_ml_shape.txt");
-
-//             fout
-//               << ml_input.H << " "
-//               << ml_input.W << "\n";
-//           }
-
-
-//           std::cout
-//             << "[ML PARITY] dumped C++ preprocessor outputs"
-//             << "\n  H,W = "
-//             << ml_input.H
-//             << ","
-//             << ml_input.W
-//             << std::endl;
-
-
-//           dumped_ml_preprocessor_parity = true;
-//         }
-
-// //END TEMPORARY EVENT DUMPING FOR DEBUGGING
-
-
-
         std::vector<float> ml_logits;
 
-
-        const bool inference_ok =
-          fMLHitFinder->Run(
-            ml_input.x3d,
-            ml_input.extra,
-            ml_input.H,
-            ml_input.W,
-            ml_logits
-          );
-
-
-        // // ============================================================
-        // // ML PARITY: dump raw ONNX logits for first successful event
-        // // ============================================================
-
-        // static bool dumped_ml_logits_parity = false;
-
-        // if(
-        //   inference_ok &&
-        //   !dumped_ml_logits_parity
-        // ){
-        //   std::ofstream fout("cpp_logits.txt");
-
-        //   if( fout ){
-
-        //     fout << std::setprecision(
-        //       std::numeric_limits<float>::max_digits10
-        //     );
-
-        //     for( const float value : ml_logits ){
-        //       fout << value << "\n";
-        //     }
-
-        //     fout.close();
-
-        //     std::cout
-        //       << "[ML PARITY] dumped C++ logits"
-        //       << "\n  logits.size = "
-        //       << ml_logits.size()
-        //       << std::endl;
-
-        //     dumped_ml_logits_parity = true;
-        //   }
-        // }
-        // //END TEMPORARY ML PARITY DUMPING
-
-
-
-
-
-
-
-
-          // ============================================================
-          // ML POSTPROCESSING
-          //
-          // Temporary threshold:
-          //   PRED_THR = 0.60
-          //
-          // This does NOT modify conventional SBS hits.
-          // ============================================================
+        const bool inference_ok = fMLHitFinder->Run( ml_input.x3d, ml_input.extra, ml_input.H, ml_input.W, ml_logits);       
 
           SBSGEMMLPostprocessResult ml_post;
 
           bool postprocess_ok = false;
 
-
           // Temporary deployment threshold.
           // We will replace/check this against checkpoint best_thr later.
           constexpr float ML_PRED_THR = 0.60f;
-
 
           if( inference_ok ){
 
             SBSGEMMLPostprocessor postprocessor;
 
-
-            postprocess_ok =
-              postprocessor.Process(
-                ml_logits,
-                ml_input,
-                ML_PRED_THR,
-                ml_post
-              );
+            postprocess_ok = postprocessor.Process( ml_logits, ml_input, ML_PRED_THR, ml_post );
           }
-
 
           // ============================================================
           // Convert ML blobs into physical SBS hit candidates
           // ============================================================
 
-          std::vector<SBSGEMMLHitCandidate>
-            ml_hit_candidates;
+          //std::vector<SBSGEMMLHitCandidate>  ml_hit_candidates;
 
-
-          bool ml_geometry_ok = false;
-
-
+          // bool ml_geometry_ok = false;
+          // if ( ml_post.blobs.size() > 0 ) std::cout << "!!!!!!!!!!!! ML Blobs > 0 !!!!!!!!!!!!!!" << std::endl;
           if( postprocess_ok ){
 
-            ml_geometry_ok =
-              BuildMLHitCandidates(
-                ml_post,
-                ml_hit_candidates
-              );
-          }
-
-
-
-
-
-
-
-
-
-
-          // // ============================================================
-          // // Temporary ML hit-candidate geometry diagnostics
-          // // ============================================================
-
-          // static unsigned int ml_geometry_debug_count = 0;
-
-
-          // if(
-          //   ml_geometry_ok &&
-          //   ml_geometry_debug_count < 30
-          // ){
-
-          //   const std::size_t naccepted =
-          //     std::count_if(
-          //       ml_hit_candidates.begin(),
-          //       ml_hit_candidates.end(),
-          //       [](const SBSGEMMLHitCandidate& hit){
-          //         return hit.accepted;
-          //       }
-          //     );
-
-
-          //   const std::size_t noutside_active =
-          //     std::count_if(
-          //       ml_hit_candidates.begin(),
-          //       ml_hit_candidates.end(),
-          //       [](const SBSGEMMLHitCandidate& hit){
-          //         return !hit.inside_active_area;
-          //       }
-          //     );
-
-
-          //   const std::size_t noutside_roi =
-          //     std::count_if(
-          //       ml_hit_candidates.begin(),
-          //       ml_hit_candidates.end(),
-          //       [](const SBSGEMMLHitCandidate& hit){
-          //         return
-          //           hit.inside_active_area &&
-          //           !hit.inside_roi;
-          //       }
-          //     );
-
-
-          //   std::cout
-          //     << "\n============================================================\n"
-          //     << "[SBSGEMModule] ML HIT CANDIDATES\n"
-          //     << "  module                  = "
-          //     << GetParent()->GetName()
-          //     << "."
-          //     << GetName()
-          //     << "\n"
-          //     << "  postprocessed blobs     = "
-          //     << ml_post.blobs.size()
-          //     << "\n"
-          //     << "  geometry candidates     = "
-          //     << ml_hit_candidates.size()
-          //     << "\n"
-          //     << "  accepted                = "
-          //     << naccepted
-          //     << "\n"
-          //     << "  outside active area     = "
-          //     << noutside_active
-          //     << "\n"
-          //     << "  active but outside ROI  = "
-          //     << noutside_roi
-          //     << "\n";
-
-
-          //   const std::size_t max_to_print =
-          //     std::min<std::size_t>(
-          //       ml_hit_candidates.size(),
-          //       20
-          //     );
-
-
-          //   for(
-          //     std::size_t i = 0;
-          //     i < max_to_print;
-          //     i++
-          //   ){
-
-          //     const auto& hit =
-          //       ml_hit_candidates[i];
-
-
-          //     std::cout
-          //       << "\n"
-          //       << "  candidate "
-          //       << i
-          //       << ":\n"
-          //       << "    blob_id          = "
-          //       << hit.blob_id
-          //       << "\n"
-          //       << "    U strip          = "
-          //       << hit.u_strip
-          //       << "\n"
-          //       << "    V strip          = "
-          //       << hit.v_strip
-          //       << "\n"
-          //       << "    U,V [m]          = "
-          //       << hit.u
-          //       << ", "
-          //       << hit.v
-          //       << "\n"
-          //       << "    X,Y [m]          = "
-          //       << hit.x
-          //       << ", "
-          //       << hit.y
-          //       << "\n"
-          //       << "    active area      = "
-          //       << hit.inside_active_area
-          //       << "\n"
-          //       << "    inside exact ROI = "
-          //       << hit.inside_roi
-          //       << "\n"
-          //       << "    ROI index        = "
-          //       << hit.roi_index
-          //       << "\n"
-          //       << "    accepted         = "
-          //       << hit.accepted
-          //       << "\n"
-          //       << "    blob area        = "
-          //       << hit.area
-          //       << "\n";
-          //   }
-
-
-          //   if(
-          //     ml_hit_candidates.size() >
-          //     max_to_print
-          //   ){
-          //     std::cout
-          //       << "\n  ... "
-          //       << (
-          //         ml_hit_candidates.size()
-          //         - max_to_print
-          //       )
-          //       << " additional candidates not printed\n";
-          //   }
-
-
-          //   std::cout
-          //     << "============================================================"
-          //     << std::endl;
-
-
-          //   ml_geometry_debug_count++;
-          // }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-          
-          // // ============================================================
-          // // ML POSTPROCESSING PARITY DUMP
-          // // ============================================================
-
-          // static bool dumped_ml_postprocess_parity = false;
-
-          // if(
-          //   postprocess_ok &&
-          //   !dumped_ml_postprocess_parity
-          // ){
-
-          //   // ----------------------------------------------------------
-          //   // sigmoid(logits)
-          //   // ----------------------------------------------------------
-
-          //   {
-          //     std::ofstream fout("cpp_prob.txt");
-
-          //     fout << std::setprecision(
-          //       std::numeric_limits<float>::max_digits10
-          //     );
-
-          //     for( const float value : ml_post.prob ){
-          //       fout << value << "\n";
-          //     }
-          //   }
-
-
-          //   // ----------------------------------------------------------
-          //   // sigmoid(logits) * valid_mask
-          //   // ----------------------------------------------------------
-
-          //   {
-          //     std::ofstream fout("cpp_prob_valid.txt");
-
-          //     fout << std::setprecision(
-          //       std::numeric_limits<float>::max_digits10
-          //     );
-
-          //     for( const float value : ml_post.prob_valid ){
-          //       fout << value << "\n";
-          //     }
-          //   }
-
-
-          //   // ----------------------------------------------------------
-          //   // Binary threshold mask
-          //   // ----------------------------------------------------------
-
-          //   {
-          //     std::ofstream fout("cpp_pred_mask.txt");
-
-          //     for(
-          //       const unsigned char value :
-          //       ml_post.pred_mask
-          //     ){
-          //       fout
-          //         << static_cast<int>(value)
-          //         << "\n";
-          //     }
-          //   }
-
-
-          //   // ----------------------------------------------------------
-          //   // Blob table
-          //   //
-          //   // Columns:
-          //   //
-          //   // blob_id
-          //   // cy
-          //   // cx
-          //   // iy
-          //   // ix
-          //   // y_strip   (V)
-          //   // x_strip   (U)
-          //   // area
-          //   // real_area
-          //   // ----------------------------------------------------------
-
-          //   {
-          //     std::ofstream fout("cpp_blobs.txt");
-
-          //     fout << std::setprecision(
-          //       std::numeric_limits<double>::max_digits10
-          //     );
-
-          //     for( const auto& blob : ml_post.blobs ){
-
-          //       fout
-          //         << blob.blob_id << " "
-          //         << blob.cy << " "
-          //         << blob.cx << " "
-          //         << blob.iy << " "
-          //         << blob.ix << " "
-          //         << blob.y_strip << " "
-          //         << blob.x_strip << " "
-          //         << blob.area << " "
-          //         << blob.real_area
-          //         << "\n";
-          //     }
-          //   }
-
-
-          //   std::cout
-          //     << "[ML PARITY] dumped C++ postprocessing outputs"
-          //     << "\n  predicted blobs = "
-          //     << ml_post.blobs.size()
-          //     << std::endl;
-
-
-          //   dumped_ml_postprocess_parity = true;
-          // }
-          // //END ML POSTPROCESSING PARITY DUMP
-
-//           // ============================================================
-//           // Temporary ML postprocessing diagnostics
-//           // ============================================================
-
-//           static unsigned int ml_post_debug_count = 0;
-
-
-//           if(
-//             postprocess_ok &&
-//             ml_post_debug_count < 30
-//           ){
-
-//             const std::size_t npred_pixels =
-//               std::count_if(
-//                 ml_post.pred_mask.begin(),
-//                 ml_post.pred_mask.end(),
-//                 [](unsigned char value){
-//                   return value != 0;
-//                 }
-//               );
-
-
-//             std::cout
-//               << "\n============================================================\n"
-//               << "[SBSGEMModule] ML POSTPROCESS\n"
-//               << "  module             = "
-//               << GetParent()->GetName()
-//               << "."
-//               << GetName()
-//               << "\n"
-//               << "  threshold          = "
-//               << ML_PRED_THR
-//               << "\n"
-//               << "  H,W                = "
-//               << ml_input.H
-//               << ","
-//               << ml_input.W
-//               << "\n"
-//               << "  predicted pixels   = "
-//               << npred_pixels
-//               << "\n"
-//               << "  predicted blobs    = "
-//               << ml_post.blobs.size()
-//               << "\n";
-
-
-//             const std::size_t max_blobs_to_print =
-//               std::min<std::size_t>(
-//                 ml_post.blobs.size(),
-//                 20
-//               );
-
-
-//             for(
-//               std::size_t iblob = 0;
-//               iblob < max_blobs_to_print;
-//               iblob++
-//             ){
-
-//               const auto& blob =
-//                 ml_post.blobs[iblob];
-
-
-//               std::cout
-//                 << "\n"
-//                 << "  blob "
-//                 << blob.blob_id
-//                 << ":\n"
-//                 << "    centroid cy,cx = "
-//                 << blob.cy
-//                 << ", "
-//                 << blob.cx
-//                 << "\n"
-//                 << "    image iy,ix    = "
-//                 << blob.iy
-//                 << ", "
-//                 << blob.ix
-//                 << "\n"
-//                 << "    V strip        = "
-//                 << blob.y_strip
-//                 << "\n"
-//                 << "    U strip        = "
-//                 << blob.x_strip
-//                 << "\n"
-//                 << "    area           = "
-//                 << blob.area
-//                 << "\n"
-//                 << "    real_area      = "
-//                 << blob.real_area
-//                 << "\n";
-//             }
-
-
-//             if(
-//               ml_post.blobs.size() >
-//               max_blobs_to_print
-//             ){
-
-//               std::cout
-//                 << "\n  ... "
-//                 << (
-//                   ml_post.blobs.size()
-//                   - max_blobs_to_print
-//                 )
-//                 << " additional blobs not printed\n";
-//             }
-
-
-//             std::cout
-//               << "============================================================"
-//               << std::endl;
-
-
-//             ml_post_debug_count++;
-//           }
-
-
-// //END TEMPORARY ML POSTPROCESSING DIAGNOSTICS
-
-
-
-        
-        // static unsigned int ml_debug_count = 0;
-
-
-        // if(
-        //   inference_ok &&
-        //   ml_debug_count < 30
-        // ){
-
-        //   const std::size_t nreal_u =
-        //     std::count_if(
-        //       ml_input.x_ids.begin(),
-        //       ml_input.x_ids.end(),
-        //       [](int id){ return id >= 0; }
-        //     );
-
-
-        //   const std::size_t nreal_v =
-        //     std::count_if(
-        //       ml_input.y_ids.begin(),
-        //       ml_input.y_ids.end(),
-        //       [](int id){ return id >= 0; }
-        //     );
-
-
-        //   std::cout
-        //     << "\n============================================================\n"
-        //     << "[SBSGEMModule] REAL ML EVENT\n"
-        //     << "  module              = "
-        //     << GetParent()->GetName()
-        //     << "."
-        //     << GetName()
-        //     << "\n"
-        //     << "  decoded strips       = "
-        //     << fNstrips_hit
-        //     << "\n"
-        //     << "  ROI input U strips   = "
-        //     << ml_u_strips.size()
-        //     << "\n"
-        //     << "  ROI input V strips   = "
-        //     << ml_v_strips.size()
-        //     << "\n"
-        //     << "  real U image cols    = "
-        //     << nreal_u
-        //     << "\n"
-        //     << "  real V image rows    = "
-        //     << nreal_v
-        //     << "\n"
-        //     << "  H,W                  = "
-        //     << ml_input.H
-        //     << ","
-        //     << ml_input.W
-        //     << "\n"
-        //     << "  x3d.size             = "
-        //     << ml_input.x3d.size()
-        //     << "\n"
-        //     << "  extra.size           = "
-        //     << ml_input.extra.size()
-        //     << "\n"
-        //     << "  logits.size          = "
-        //     << ml_logits.size()
-        //     << "\n"
-        //     << "============================================================"
-        //     << std::endl;
-
-
-        //   ml_debug_count++;
-        // }
+            success_ML_hit_finding = Make1DClustersAnd2DHitsFromMLblobs( ml_post.blobs );
+            // ml_geometry_ok =  BuildMLHitCandidates( ml_post, ml_hit_candidates );
+          }         
       }
     }
-  }
+  } 
 
-
-
-
-  // Let's handle this the following way. We only want to call 1D cluster-finding and 2D hit finding ONCE, regardless of
-  // the number of constraints! 
-  // This means that if we want to handle MORE than one constraint point, we MUST set fStoreAll1Dclusters to true
-  // 
-
-  // TString sname;
-  // sname.Form("%s.%s.%s",(static_cast<THaDetector *>(GetParent()) )->GetApparatus()->GetName(),GetParent()->GetName(), GetName() );
-
-  // if( sname.Contains("gemCeF") ){
-  //   std::cout << "Calling hit reconstruction for detector " << (static_cast<THaDetector *>(GetParent()) )->GetApparatus()->GetName() << "."
-  // 	      << GetParent()->GetName() << "." << GetName()
-  // 	      << ", N fired strips = " << fNstrips_hit << std::endl;
-  //   std::cout << "Number of constraints defined = " << fxcmin.size() << std::endl;
-  //   for( int i=0; i<fxcmin.size(); i++ ){
-  //     std::cout << "Constraint " << i << ": (xmin,xmax,ymin,ymax)=("
-  // 		<< fxcmin[i] << ", " << fxcmax[i] << ", "
-  // 		<< fycmin[i] << ", " << fycmax[i] << ")" << std::endl;
-  //   }
-  // }
-  //Start with 1D clustering; if the constraint array for this module has EXACTLY one point and the store all clusters flag is
-  // NOT set, do the clustering with constraints! Otherwise do it without constraints!
-
-  // if( fxcmin.size() >= 1 && !fStoreAll1Dclusters ){ 
-
-  //   double xcenter = 0.5*(fxcmin[0]+fxcmax[0]);
-  //   double xwidth = 0.5*(fxcmax[0]-fxcmin[0]);
-  //   double ycenter = 0.5*(fycmin[0]+fycmax[0]);
-  //   double ywidth = 0.5*(fycmax[0]-fycmin[0]);
-
-  //   double ucenter = xcenter * fPxU + ycenter * fPyU;
-  //   double vcenter = xcenter * fPxV + ycenter * fPyV;
-
-  //   double umin,umax,vmin,vmax;
-
-  //   double xmin = fxcmin[0];
-  //   double xmax = fxcmax[0];
-  //   double ymin = fycmin[0];
-  //   double ymax = fycmax[0];
-    
-  //   //check the four corners of the rectangle and compute the maximum values of u and v occuring at the four corners of the rectangular region:
-  //   // NOTE: we will ALSO enforce the 2D search region in X and Y when we combine 1D U/V clusters into 2D X/Y hits, which, depending on the U/V strip orientation
-  //   // can exclude some 2D hits that would have passed the U/V constraints defined by the corners of the X/Y rectangle, but been outside the X/Y constraint rectangle
-
-  //   double u00 = xmin * fPxU + ymin * fPyU;
-  //   double u01 = xmin * fPxU + ymax * fPyU;
-  //   double u10 = xmax * fPxU + ymin * fPyU;
-  //   double u11 = xmax * fPxU + ymax * fPyU;
-
-  //   //this is some elegant-looking (compact) code, but perhaps algorithmically clunky:
-  //   umin = std::min( u00, std::min(u01, std::min(u10, u11) ) );
-  //   umax = std::max( u00, std::max(u01, std::max(u10, u11) ) );
-
-  //   double v00 = xmin * fPxV + ymin * fPyV;
-  //   double v01 = xmin * fPxV + ymax * fPyV;
-  //   double v10 = xmax * fPxV + ymin * fPyV;
-  //   double v11 = xmax * fPxV + ymax * fPyV;
+  //if ( success_ML_hit_finding ) std::cout << "*** ML Hit Made! ***" << std::endl;
   
-  //   vmin = std::min( v00, std::min(v01, std::min(v10, v11) ) );
-  //   vmax = std::max( v00, std::max(v01, std::max(v10, v11) ) );
+  // Calculating ROI boundaries.
+  double xmin = 10000000, xmax = -10000000, ymin = 10000000, ymax = -10000000; // Define bounds that are sure to be overriden.
+  double umin = 10000000, umax = -10000000, vmin = 10000000, vmax = -10000000; 
+
+  // Let us loop through all the constraint points and find the above.
+  for ( int icp = 0; icp < fxcmin.size(); icp++  ){
+
+    double xmin_icp = fxcmin[icp];
+    double xmax_icp = fxcmax[icp];
+    double ymin_icp = fycmin[icp];
+    double ymax_icp = fycmax[icp];
+
+    xmin = std::min( xmin, xmin_icp );
+    xmax = std::max( xmax, xmax_icp );
+    ymin = std::min( ymin, ymin_icp );
+    ymax = std::max( ymax, ymax_icp );
+
+    double u00 = xmin_icp * fPxU + ymin_icp * fPyU;
+    double u01 = xmin_icp * fPxU + ymax_icp * fPyU;
+    double u10 = xmax_icp * fPxU + ymin_icp * fPyU;
+    double u11 = xmax_icp * fPxU + ymax_icp * fPyU;
+
+    //this is some elegant-looking (compact) code, but perhaps algorithmically clunky:      
+    umin = std::min( umin, std::min( u00, std::min(u01, std::min(u10, u11) ) ) );
+    umax = std::max( umax, std::max( u00, std::max(u01, std::max(u10, u11) ) ) );
+
+    double v00 = xmin_icp * fPxV + ymin_icp * fPyV;
+    double v01 = xmin_icp * fPxV + ymax_icp * fPyV;
+    double v10 = xmax_icp * fPxV + ymin_icp * fPyV;
+    double v11 = xmax_icp * fPxV + ymax_icp * fPyV;
+
+    vmin = std::min( vmin, std::min( v00, std::min(v01, std::min(v10, v11) ) ) );
+    vmax = std::max( vmax, std::max( v00, std::max(v01, std::max(v10, v11) ) ) );
+  }    
+
+  fROI_xmin = xmin;
+  fROI_xmax = xmax;
+  fROI_ymin = ymin;
+  fROI_ymax = ymax;
+
+  //std::cout << "ROI strip, xmin : xmax : ymin : ymax =                             " << xmin << " : "  << xmax << " : " << ymin << " : " << ymax << std::endl;
+
+  // What strip numbers does these min and max values correspond to? 
+  // Main use case is for ML model training.
+  fStripUc_min = GetStripNumberFromPos(umin, SBSGEM::kUaxis);
+  fStripUc_max = GetStripNumberFromPos(umax, SBSGEM::kUaxis);
+  fStripVc_min = GetStripNumberFromPos(vmin, SBSGEM::kVaxis);
+  fStripVc_max = GetStripNumberFromPos(vmax, SBSGEM::kVaxis);
+
+  if ( fStripUc_min >= fNstripsU || fStripUc_max < 0 || fStripVc_min >= fNstripsV || fStripVc_max < 0 ) fIsROIinMod = false; // NO overlap of ROI with the module.
+  else{     
+    fIsROIinMod = true;
+    // Clamp the min and max strips to 0 and fNstrips<U/V>, respectively, if they are out-of-bounds.
+    if ( fStripUc_min < 0 )          fStripUc_min = 0;
+    if ( fStripUc_max >= fNstripsU ) fStripUc_max = fNstripsU - 1;
+    if ( fStripVc_min < 0 )          fStripVc_min = 0;
+  if ( fStripVc_max >= fNstripsV ) fStripVc_max = fNstripsV - 1;
+  }    
+
+  if ( !do_ML_hit_finding /*|| !success_ML_hit_finding*/ ){
+    // Let's handle this the following way. We only want to call 1D cluster-finding and 2D hit finding ONCE, regardless of
+    // the number of constraints! 
+    // This means that if we want to handle MORE than one constraint point, we MUST set fStoreAll1Dclusters to true
+    // 
+
+    // TString sname;
+    // sname.Form("%s.%s.%s",(static_cast<THaDetector *>(GetParent()) )->GetApparatus()->GetName(),GetParent()->GetName(), GetName() );
+
+    // if( sname.Contains("gemCeF") ){
+    //   std::cout << "Calling hit reconstruction for detector " << (static_cast<THaDetector *>(GetParent()) )->GetApparatus()->GetName() << "."
+    // 	      << GetParent()->GetName() << "." << GetName()
+    // 	      << ", N fired strips = " << fNstrips_hit << std::endl;
+    //   std::cout << "Number of constraints defined = " << fxcmin.size() << std::endl;
+    //   for( int i=0; i<fxcmin.size(); i++ ){
+    //     std::cout << "Constraint " << i << ": (xmin,xmax,ymin,ymax)=("
+    // 		<< fxcmin[i] << ", " << fxcmax[i] << ", "
+    // 		<< fycmin[i] << ", " << fycmax[i] << ")" << std::endl;
+    //   }
+    // }
+    //Start with 1D clustering; if the constraint array for this module has EXACTLY one point and the store all clusters flag is
+    // NOT set, do the clustering with constraints! Otherwise do it without constraints!
+
+    // if( fxcmin.size() >= 1 && !fStoreAll1Dclusters ){ 
+
+    //   double xcenter = 0.5*(fxcmin[0]+fxcmax[0]);
+    //   double xwidth = 0.5*(fxcmax[0]-fxcmin[0]);
+    //   double ycenter = 0.5*(fycmin[0]+fycmax[0]);
+    //   double ywidth = 0.5*(fycmax[0]-fycmin[0]);
+
+    //   double ucenter = xcenter * fPxU + ycenter * fPyU;
+    //   double vcenter = xcenter * fPxV + ycenter * fPyV;
+
+    //   double umin,umax,vmin,vmax;
+
+    //   double xmin = fxcmin[0];
+    //   double xmax = fxcmax[0];
+    //   double ymin = fycmin[0];
+    //   double ymax = fycmax[0];
+      
+    //   //check the four corners of the rectangle and compute the maximum values of u and v occuring at the four corners of the rectangular region:
+    //   // NOTE: we will ALSO enforce the 2D search region in X and Y when we combine 1D U/V clusters into 2D X/Y hits, which, depending on the U/V strip orientation
+    //   // can exclude some 2D hits that would have passed the U/V constraints defined by the corners of the X/Y rectangle, but been outside the X/Y constraint rectangle
+
+    //   double u00 = xmin * fPxU + ymin * fPyU;
+    //   double u01 = xmin * fPxU + ymax * fPyU;
+    //   double u10 = xmax * fPxU + ymin * fPyU;
+    //   double u11 = xmax * fPxU + ymax * fPyU;
+
+    //   //this is some elegant-looking (compact) code, but perhaps algorithmically clunky:
+    //   umin = std::min( u00, std::min(u01, std::min(u10, u11) ) );
+    //   umax = std::max( u00, std::max(u01, std::max(u10, u11) ) );
+
+    //   double v00 = xmin * fPxV + ymin * fPyV;
+    //   double v01 = xmin * fPxV + ymax * fPyV;
+    //   double v10 = xmax * fPxV + ymin * fPyV;
+    //   double v11 = xmax * fPxV + ymax * fPyV;
     
-  //   find_clusters_1D(SBSGEM::kUaxis, ucenter, 0.5*(umax-umin) ); //u strips
-  //   find_clusters_1D(SBSGEM::kVaxis, vcenter, 0.5*(vmax-vmin) ); //v strips
-  // } else { //use the default wide-open limits!
-  //   // std::cout << "Calling 1D cluster finding with storage of ALL 1D clusters, num. constraints = "
-  //   // 	      << fxcmin.size() << std::endl;
-  //   find_clusters_1D(SBSGEM::kUaxis);
-  //   find_clusters_1D(SBSGEM::kVaxis);
-  // }
+    //   vmin = std::min( v00, std::min(v01, std::min(v10, v11) ) );
+    //   vmax = std::max( v00, std::max(v01, std::max(v10, v11) ) );
+      
+    //   find_clusters_1D(SBSGEM::kUaxis, ucenter, 0.5*(umax-umin) ); //u strips
+    //   find_clusters_1D(SBSGEM::kVaxis, vcenter, 0.5*(vmax-vmin) ); //v strips
+    // } else { //use the default wide-open limits!
+    //   // std::cout << "Calling 1D cluster finding with storage of ALL 1D clusters, num. constraints = "
+    //   // 	      << fxcmin.size() << std::endl;
+    //   find_clusters_1D(SBSGEM::kUaxis);
+    //   find_clusters_1D(SBSGEM::kVaxis);
+    // }
 
     if( fxcmin.size() >= 1 ){
 
-    double xmin = 10000000, xmax = -10000000, ymin = 10000000, ymax = -10000000; // Define bounds that are sure to be overriden.
-    double umin = 10000000, umax = -10000000, vmin = 10000000, vmax = -10000000; 
+      // double xmin = 10000000, xmax = -10000000, ymin = 10000000, ymax = -10000000; // Define bounds that are sure to be overriden.
+      // double umin = 10000000, umax = -10000000, vmin = 10000000, vmax = -10000000; 
 
-    // Let us loop through all the constraint points and find the above.
-    for ( int icp = 0; icp < fxcmin.size(); icp++  ){
+      // // Let us loop through all the constraint points and find the above.
+      // for ( int icp = 0; icp < fxcmin.size(); icp++  ){
 
-      double xmin_icp = fxcmin[icp];
-      double xmax_icp = fxcmax[icp];
-      double ymin_icp = fycmin[icp];
-      double ymax_icp = fycmax[icp];
+      //   double xmin_icp = fxcmin[icp];
+      //   double xmax_icp = fxcmax[icp];
+      //   double ymin_icp = fycmin[icp];
+      //   double ymax_icp = fycmax[icp];
 
-      xmin = std::min( xmin, xmin_icp );
-      xmax = std::max( xmax, xmax_icp );
-      ymin = std::min( ymin, ymin_icp );
-      ymax = std::max( ymax, ymax_icp );
+      //   xmin = std::min( xmin, xmin_icp );
+      //   xmax = std::max( xmax, xmax_icp );
+      //   ymin = std::min( ymin, ymin_icp );
+      //   ymax = std::max( ymax, ymax_icp );
 
-      double u00 = xmin_icp * fPxU + ymin_icp * fPyU;
-      double u01 = xmin_icp * fPxU + ymax_icp * fPyU;
-      double u10 = xmax_icp * fPxU + ymin_icp * fPyU;
-      double u11 = xmax_icp * fPxU + ymax_icp * fPyU;
+      //   double u00 = xmin_icp * fPxU + ymin_icp * fPyU;
+      //   double u01 = xmin_icp * fPxU + ymax_icp * fPyU;
+      //   double u10 = xmax_icp * fPxU + ymin_icp * fPyU;
+      //   double u11 = xmax_icp * fPxU + ymax_icp * fPyU;
 
-      //this is some elegant-looking (compact) code, but perhaps algorithmically clunky:      
-      umin = std::min( umin, std::min( u00, std::min(u01, std::min(u10, u11) ) ) );
-      umax = std::max( umax, std::max( u00, std::max(u01, std::max(u10, u11) ) ) );
+      //   //this is some elegant-looking (compact) code, but perhaps algorithmically clunky:      
+      //   umin = std::min( umin, std::min( u00, std::min(u01, std::min(u10, u11) ) ) );
+      //   umax = std::max( umax, std::max( u00, std::max(u01, std::max(u10, u11) ) ) );
 
-      double v00 = xmin_icp * fPxV + ymin_icp * fPyV;
-      double v01 = xmin_icp * fPxV + ymax_icp * fPyV;
-      double v10 = xmax_icp * fPxV + ymin_icp * fPyV;
-      double v11 = xmax_icp * fPxV + ymax_icp * fPyV;
+      //   double v00 = xmin_icp * fPxV + ymin_icp * fPyV;
+      //   double v01 = xmin_icp * fPxV + ymax_icp * fPyV;
+      //   double v10 = xmax_icp * fPxV + ymin_icp * fPyV;
+      //   double v11 = xmax_icp * fPxV + ymax_icp * fPyV;
 
-      vmin = std::min( vmin, std::min( v00, std::min(v01, std::min(v10, v11) ) ) );
-      vmax = std::max( vmax, std::max( v00, std::max(v01, std::max(v10, v11) ) ) );
-    }    
+      //   vmin = std::min( vmin, std::min( v00, std::min(v01, std::min(v10, v11) ) ) );
+      //   vmax = std::max( vmax, std::max( v00, std::max(v01, std::max(v10, v11) ) ) );
+      // }    
 
-    double ucenter = 0.5*(umin + umax);
-    double vcenter = 0.5*(vmin + vmax);
+      // fROI_xmin = xmin;
+      // fROI_xmax = xmax;
+      // fROI_ymin = ymin;
+      // fROI_ymax = ymax;
+
+      // //std::cout << "ROI strip, xmin : xmax : ymin : ymax =                             " << xmin << " : "  << xmax << " : " << ymin << " : " << ymax << std::endl;
+
+      // // What strip numbers does these min and max values correspond to? 
+      // // Main use case is for ML model training.
+      // fStripUc_min = GetStripNumberFromPos(umin, SBSGEM::kUaxis);
+      // fStripUc_max = GetStripNumberFromPos(umax, SBSGEM::kUaxis);
+      // fStripVc_min = GetStripNumberFromPos(vmin, SBSGEM::kVaxis);
+      // fStripVc_max = GetStripNumberFromPos(vmax, SBSGEM::kVaxis);
+
+      // if ( fStripUc_min >= fNstripsU || fStripUc_max < 0 || fStripVc_min >= fNstripsV || fStripVc_max < 0 ) fIsROIinMod = false; // NO overlap of ROI with the module.
+      // else{     
+      //  fIsROIinMod = true;
+      //  // Clamp the min and max strips to 0 and fNstrips<U/V>, respectively, if they are out-of-bounds.
+      //  if ( fStripUc_min < 0 )          fStripUc_min = 0;
+      //  if ( fStripUc_max >= fNstripsU ) fStripUc_max = fNstripsU - 1;
+      //  if ( fStripVc_min < 0 )          fStripVc_min = 0;
+      // if ( fStripVc_max >= fNstripsV ) fStripVc_max = fNstripsV - 1;
+      // }    
+
+      //std::cout << "ROI strip, umin : umax : vmin : vmax : IN/OUT? =                   " << umin << " : "  << umax << " : " << vmin << " : " << vmax << " : " << fIsROIinMod << std::endl;
+      //std::cout << "ROI strip, istrip_umin : istrip_umax : istrip_vmin : istrip_vmax = " << fStripUc_min << " : " << fStripUc_max << " : " << fStripVc_min << " : " << fStripVc_max << std::endl << std::endl;   
+
+      double ucenter = 0.5*(umin + umax);
+      double vcenter = 0.5*(vmin + vmax);
+      
+      find_clusters_1D(SBSGEM::kUaxis, ucenter, 0.5*(umax-umin) ); //u strips
+      find_clusters_1D(SBSGEM::kVaxis, vcenter, 0.5*(vmax-vmin) ); //v strips
+    } else { //use the default wide-open limits!
+      // std::cout << "Calling 1D cluster finding with storage of ALL 1D clusters, num. constraints = "
+      //        << fxcmin.size() << std::endl;
+      find_clusters_1D(SBSGEM::kUaxis);
+      find_clusters_1D(SBSGEM::kVaxis);
+    }
+
+    // std::cout << "After 1D cluster-finding, (fNclustU,fNclustV)=("
+    //      << fNclustU << ", " << fNclustV << ")" << std::endl;
     
-    find_clusters_1D(SBSGEM::kUaxis, ucenter, 0.5*(umax-umin) ); //u strips
-    find_clusters_1D(SBSGEM::kVaxis, vcenter, 0.5*(vmax-vmin) ); //v strips
-  } else { //use the default wide-open limits!
-    // std::cout << "Calling 1D cluster finding with storage of ALL 1D clusters, num. constraints = "
-    //        << fxcmin.size() << std::endl;
-    find_clusters_1D(SBSGEM::kUaxis);
-    find_clusters_1D(SBSGEM::kVaxis);
+    //Now make 2D clusters:
+
+    if( fNclustU > 0 && fNclustV > 0 ){
+
+      fGoodUclustersIndex.clear();
+      fGoodVclustersIndex.clear();
+      fGoodUclustersIndex.resize( fNclustU );
+      fGoodVclustersIndex.resize( fNclustV );
+
+      fNclustU_good = 0;
+      fNclustV_good = 0;
+
+      for ( int iclus = 0; iclus < fNclustU; iclus++ ){      
+        if ( fUclusters[iclus].keep == true ){
+          fGoodUclustersIndex[fNclustU_good] = iclus;
+          fNclustU_good++;
+        }
+      }
+      for ( int iclus = 0; iclus < fNclustV; iclus++ ){
+        if ( fVclusters[iclus].keep == true ){
+          fGoodVclustersIndex[fNclustV_good] = iclus;
+          fNclustV_good++;
+        }
+      }
+    
+      // fxcmin = -1.e12;
+      // fxcmax = 1.e12;
+      // fycmin = -1.e12;
+      // fycmax = 1.e12;
+
+      fill_2D_hit_arrays();
+    }
   }
 
-  // std::cout << "After 1D cluster-finding, (fNclustU,fNclustV)=("
-  //      << fNclustU << ", " << fNclustV << ")" << std::endl;
-  
-  //Now make 2D clusters:
-
-  if( fNclustU > 0 && fNclustV > 0 ){
-
-    fGoodUclustersIndex.clear();
-    fGoodVclustersIndex.clear();
-    fGoodUclustersIndex.resize( fNclustU );
-    fGoodVclustersIndex.resize( fNclustV );
-
-    fNclustU_good = 0;
-    fNclustV_good = 0;
-
-    for ( int iclus = 0; iclus < fNclustU; iclus++ ){      
-      if ( fUclusters[iclus].keep == true ){
-        fGoodUclustersIndex[fNclustU_good] = iclus;
-        fNclustU_good++;
-      }
-    }
-    for ( int iclus = 0; iclus < fNclustV; iclus++ ){
-      if ( fVclusters[iclus].keep == true ){
-        fGoodVclustersIndex[fNclustV_good] = iclus;
-        fNclustV_good++;
-      }
-    }
-  
-    // fxcmin = -1.e12;
-    // fxcmax = 1.e12;
-    // fycmin = -1.e12;
-    // fycmax = 1.e12;
-
-    fill_2D_hit_arrays();
-
-  }
+  // We will want to have a flag controlling whether or not to do good-ADC at the end.
+  find_goodADC_clusters_1D(SBSGEM::kUaxis);
+  find_goodADC_clusters_1D(SBSGEM::kVaxis);
+  fill_goodADC_2D_hit_arrays();
 }
 
 // void SBSGEMModule::find_2Dhits(TVector2 constraint_center, TVector2 constraint_width ){
@@ -5954,7 +5813,7 @@ void SBSGEMModule::find_clusters_1D( SBSGEM::GEMaxis_t axis, Double_t constraint
     
     int nstrips = striphi-striplo+1;
 
-    double sumx = 0.0, sumx2 = 0.0, sumADC = 0.0, sumt = 0.0, sumt2 = 0.0;
+    double sumx = 0.0, sumx2 = 0.0, sumADC = 0.0, sumgoodADC = 0.0, sumt = 0.0, sumt2 = 0.0;
     double sumwx = 0.0;
     double sumtdeconv = 0.0;
     double sumADCdeconv = 0.0;
@@ -6026,6 +5885,7 @@ void SBSGEMModule::find_clusters_1D( SBSGEM::GEMaxis_t axis, Double_t constraint
       clusttemp.hitindex.push_back( hitindex[istrip] ); //do we use this anywhere? Yes, it is good to keep track of this if we want to access raw strip info later on 
 				       //sumADC += ADCstrip;
       sumADC += fADCsums[hitindex[istrip]]*splitfraction[istrip];
+      sumgoodADC += fGoodADCsums[hitindex[istrip]];
 				       
       sumADCdeconv += ADCstrip_deconv;
       //sumADCdeconv_combo += fADCmaxDeconvCombo[hitindex[istrip]]*splitfraction[istrip];
@@ -6078,6 +5938,7 @@ void SBSGEMModule::find_clusters_1D( SBSGEM::GEMaxis_t axis, Double_t constraint
     clusttemp.hitpos_mean = sumx / sumwx;
     clusttemp.hitpos_sigma = sqrt( sumx2/sumwx - pow(clusttemp.hitpos_mean,2) );
     clusttemp.clusterADCsum = sumADC;
+    clusttemp.clustergoodADCsum = sumgoodADC; // MC only. If not should be just 0.
     clusttemp.clusterADCsumDeconv = sumADCdeconv;
     clusttemp.clusterADCsumDeconvMaxCombo = maxADCcombo_deconv;
     clusttemp.t_mean = sumt / sumwx;
@@ -6469,6 +6330,7 @@ void SBSGEMModule::find_clusters_1D( SBSGEM::GEMaxis_t axis, Double_t constraint
   fClustering1DIsDone = true;
 }
 
+
 void SBSGEMModule::fill_2D_hit_arrays(){
   
   //Clear out the 2D hit array to get rid of any leftover junk from prior events:
@@ -6525,6 +6387,7 @@ void SBSGEMModule::fill_2D_hit_arrays(){
 	//Initialize "keep" to true:
 	hittemp.keep = true;
 	hittemp.highquality = false;
+  hittemp.isMLhit = false;
 	hittemp.ontrack = false;
 	hittemp.trackidx = -1;
 	hittemp.iuclust = iu;
@@ -6562,6 +6425,7 @@ void SBSGEMModule::fill_2D_hit_arrays(){
 	  if( passed_any_constraint || fxcmin.size() == 0 ){
 	    hittemp.thit = 0.5*(fUclusters[iu].t_mean + fVclusters[iv].t_mean);
 	    hittemp.Ehit = 0.5*(fUclusters[iu].clusterADCsum + fVclusters[iv].clusterADCsum);
+      hittemp.goodADC_Ehit = 0.5*(fUclusters[iu].clustergoodADCsum + fVclusters[iv].clustergoodADCsum);
 	    
 	    hittemp.thitcorr = hittemp.thit; //don't apply any corrections on thit yet
 	    
@@ -6717,6 +6581,361 @@ void SBSGEMModule::fill_2D_hit_arrays(){
   
   filter_2Dhits();
   
+}
+
+
+void SBSGEMModule::find_goodADC_clusters_1D( SBSGEM::GEMaxis_t axis ){
+
+  UShort_t maxsep = ( axis == SBSGEM::kUaxis ) ? fMaxNeighborsU_totalcharge : fMaxNeighborsV_totalcharge;
+  UShort_t maxsepcoord = ( axis == SBSGEM::kUaxis ) ? fMaxNeighborsU_hitpos : fMaxNeighborsV_hitpos;
+  UInt_t Nstrips = ( axis == SBSGEM::kUaxis ) ? fNstripsU : fNstripsV;
+  Double_t pitch = ( axis == SBSGEM::kUaxis ) ? fUStripPitch : fVStripPitch;
+  Double_t offset = (axis == SBSGEM::kUaxis) ? fUStripOffset : fVStripOffset;
+
+  std::vector<sbsgemcluster_t> &clusters = (axis == SBSGEM::kUaxis) ? fUclusters_goodADC : fVclusters_goodADC;
+  UInt_t &nclust = (axis == SBSGEM::kUaxis) ? fNclustU_goodADC : fNclustV_goodADC;
+
+  nclust = 0;
+  clusters.clear();
+
+  std::set<UShort_t> striplist; //sorted list of strips for 1D clustering.
+  std::map<UShort_t, UInt_t> hitindex; //key = strip ID, mapped value = index in decoded hit array, needed to access the other information efficiently:
+  std::map<UShort_t, Double_t> ADC_strip; // These are the (configuration-dependent) quantities we use for clustering.
+
+  for ( int ihit=0; ihit < fNstrips_hit_goodADC; ihit++ ){
+
+    if ( fAxis_goodADC[ihit] == axis && fGoodADCsums[ihit] > 0 ){ // Only fill if we have good-ADC.
+
+      bool newstrip = (striplist.insert( fStrip_goodADC[ihit] )).second;
+
+      if ( newstrip ){ // should always be true:
+        hitindex[fStrip_goodADC[ihit]] = ihit;
+
+        // Do clustering using sums of ADC values over all time samples similar to the regular 1D clustering method.
+        ADC_strip[fStrip_goodADC[ihit]] = fGoodADCsums[ihit];        
+      }      
+    }
+  }// End loop over hits.
+
+  std::set<UShort_t> localmaxima;
+  std::map<UShort_t,bool> islocalmax;
+  UShort_t maximumstrip;
+  double threestripsum_max = 0;
+
+  for ( std::set<UShort_t>::iterator i = striplist.begin(); i != striplist.end(); ++i ){
+
+    int strip = *i;
+    double adc_stripmid = (double)ADC_strip[strip];
+    double adc_stripleft = 0., adc_stripright = 0.;
+    
+    if ( striplist.find( strip - 1 ) != striplist.end() ) adc_stripleft = (double)ADC_strip[strip-1];
+    //else adc_stripleft = 0.; 
+
+    if ( striplist.find( strip + 1 ) != striplist.end() ) adc_stripright = (double)ADC_strip[strip+1];
+    //else adc_stripright = 0.;
+
+    double this_threestripsum = adc_stripleft + adc_stripmid + adc_stripright;
+
+    if ( this_threestripsum > threestripsum_max ) {
+
+      threestripsum_max = this_threestripsum;
+      maximumstrip = strip;      
+    }
+  }
+
+  if ( striplist.size() > 0  ) localmaxima.insert(maximumstrip);
+
+  // for ( std::set<UShort_t>::iterator i=striplist.begin(); i != striplist.end(); ++i ){
+
+  //   int strip = *i;
+  //   islocalmax[strip] = false;
+
+  //   double sumstrip = (double)ADC_strip[strip];
+  //   double sumleft = 0.0;
+  //   double sumright = 0.0;
+
+  //   if ( striplist.find( strip - 1 ) != striplist.end() ) sumleft = ADC_strip[strip-1];
+  //   if ( striplist.find( strip + 1 ) != striplist.end() ) sumright = ADC_strip[strip+1];
+
+  //   if ( sumstrip >= sumleft && sumstrip >= sumright ){
+  //     islocalmax[strip] = true;
+  //     localmaxima.insert(strip);
+  //   }
+  // }
+
+  // Now check for prominance of thse local-maxima just as in the regular clustering.
+  // std::vector<int> peakstoerase;
+
+  // for ( std::set<UShort_t>::iterator i=localmaxima.begin(); i != localmaxima.end(); ++i  ){
+
+  //   int stripmax = *i;
+  //   double ADCmax = ADC_strip[stripmax];
+  //   double prominence = ADCmax;
+  //   int striplo = stripmax, striphi = stripmax;
+  //   double ADCminright = ADCmax, ADCminleft = ADCmax;
+
+  //   bool higherpeakright = false, higherpeakleft = false;
+  //   int peakright = -1, peakleft = -1;
+
+  //   while ( striplist.find( striphi+1 ) != striplist.end() ){
+  //     striphi++;
+  //     Double_t ADCtest = ADC_strip[striphi];
+
+  //     if ( ADCtest < ADCminright && !higherpeakright ){//as long as we haven't yet found a higher peak to the right, this is the lowest point between the current maximum and the next higher peak to the right:
+  //       ADCminright = ADCtest;
+  //     }
+
+  //     if ( islocalmax[striphi] && ADCtest > ADCmax ){//then this peak is in a contiguous group with another higher peak to the right:
+  //       higherpeakright = true;
+  //       peakright = striphi;
+  //     }
+  //   }
+
+  //   while( striplist.find(striplo-1) != striplist.end() ){
+  //     striplo--;
+  //     //Double_t ADCtest = fADCsums[hitindex[striplo]];
+  //     Double_t ADCtest = ADC_strip[striplo];
+  //     if( ADCtest < ADCminleft && !higherpeakleft ){ //as long as we haven't yet found a higher peak to the left, this is the lowest point between the current maximum and the next higher peak to the left:
+  //       ADCminleft = ADCtest;
+  //     }
+
+  //     if( islocalmax[striplo] && ADCtest > ADCmax ){ //then this peak is in a contiguous group with another higher peak to the left:
+  //       higherpeakleft = true;
+  //       peakleft = striplo;
+  //     }
+  //   }
+
+  //   bool peak_close = false;
+  //   if ( !higherpeakleft ) ADCminleft = 0.0;
+  //   if ( !higherpeakright ) ADCminright = 0.0;
+
+  //   if ( higherpeakleft || higherpeakright ) {//this peak is contiguous with higher peaks on either the left or right or both:
+  //      prominence = ADCmax - std::max( ADCminleft, ADCminright );
+
+  //      if ( higherpeakleft && std::abs( peakleft - stripmax ) <= 2*maxsep ) peak_close = true;
+  //      if ( higherpeakright && std::abs( peakright - stripmax ) <= 2*maxsep ) peak_close = true;
+
+  //      if ( peak_close && prominence/ADCmax < fThresh_2ndMax_fraction ) peakstoerase.push_back( stripmax );
+  //   }
+  // }
+
+  // // Erase "insignificant" peaks (those in contiguous grouping with higher peak with prominence belwo threhoslds):
+  // for ( int ipeak : peakstoerase ){
+  //   localmaxima.erase( ipeak );
+  //   islocalmax[ipeak] = false;
+  //   //std::cout << "Erasing peak: " << ipeak << std::endl;
+  // }
+
+  clusters.resize( localmaxima.size() );
+  // if ( localmaxima.size() > 1 ) std::cout << "Local Maxima bigger than 1!!!" << std::endl;
+  // else std::cout << "just One Local Max peak. Good." << std::endl;
+  // Cluster formation and cluster splitting from local maxima:
+  for ( auto i = localmaxima.begin(); i != localmaxima.end(); ++i ){
+
+    int stripmax = *i;
+    int striplo = stripmax;
+    int striphi = stripmax;
+
+    double ADCmax = ADC_strip[stripmax];
+
+    bool found_neighbor_low = true;
+
+    while( found_neighbor_low ){
+
+      found_neighbor_low = striplist.find( striplo - 1 ) != striplist.end();// && stripmax - striplo < maxsep;
+      
+      if ( found_neighbor_low ) striplo--;
+    }
+
+    bool found_neighbor_high = true;
+
+    while ( found_neighbor_high ){
+
+      found_neighbor_high = striplist.find( striphi + 1 ) != striplist.end();// && striphi - stripmax < maxsep;
+
+      if ( found_neighbor_high ) striphi++;
+    }
+
+    //cluster growing complete.
+
+    int nstrips = striphi-striplo+1;
+    //std::cout << "Nstrips: " << nstrips << std::endl;
+    //if ( nstrips < 2 ) continue; // Let's just skip clusters smaller than 2 strips => similar for regular ADC hits.
+
+    double sumx = 0.0, sumx2 = 0.0, sumADC = 0.0, sumgoodADC = 0.0, sumt = 0.0, sumt2 = 0.0;
+    double sumwx = 0.0;
+
+    // Create a cluster, but don't add it to the 1D cluster array unless it passes the track search region constraint:
+    sbsgemcluster_t clusttemp;
+    clusttemp.nstrips = nstrips;
+    clusttemp.istriplo = striplo;
+    clusttemp.istriphi = striphi;
+    clusttemp.istripmax = stripmax;
+    clusttemp.ADCsamples.resize(fN_MPD_TIME_SAMP);
+    clusttemp.DeconvADCsamples.resize(fN_MPD_TIME_SAMP, 0.0);
+    clusttemp.stripADCsum.clear();
+    clusttemp.DeconvADCsum.clear();
+    clusttemp.hitindex.clear();
+    clusttemp.rawstrip = fStripRaw[hitindex[stripmax]];
+    clusttemp.rawMPD = fStripMPD[hitindex[stripmax]];
+    clusttemp.rawAPV = fStripADC_ID[hitindex[stripmax]];
+    clusttemp.ontrack = false;
+
+    for ( int isamp=0; isamp<fN_MPD_TIME_SAMP; isamp++ ){ //initialize cluster-summed ADC samples to zero:
+      clusttemp.ADCsamples[isamp] = 0.0;
+      clusttemp.DeconvADCsamples[isamp] = 0.0;
+    }
+
+    for ( int istrip=striplo; istrip<=striphi; istrip++ ){
+
+      double sumweight = ADCmax/( 1.0 + pow((stripmax-istrip)*pitch/fSigma_hitshape, 2) );
+      double maxweight = sumweight;
+
+      for ( int jstrip=istrip-maxsep; jstrip<=istrip+maxsep; jstrip++ ){
+        if ( localmaxima.find( jstrip ) != localmaxima.end() && jstrip != stripmax ){
+          sumweight += ADC_strip[jstrip]/( 1.0 + pow((jstrip-istrip)*pitch/fSigma_hitshape, 2) );
+        }
+      }
+
+      double hitpos = (istrip + 0.5  -0.5*Nstrips) * pitch + offset; 
+      double ADCstrip = ADC_strip[istrip];
+
+      for ( int  isamp=0; isamp<fN_MPD_TIME_SAMP; isamp++){
+        clusttemp.ADCsamples[isamp] += fGoodADCsamples[hitindex[istrip]][isamp];
+      }
+
+      clusttemp.stripADCsum.push_back( fGoodADCsums[hitindex[istrip]] );
+      clusttemp.hitindex.push_back( hitindex[istrip] );
+
+      sumADC += fGoodADCsums[hitindex[istrip]];
+      sumgoodADC += fGoodADCsums[hitindex[istrip]];
+
+      if ( std::abs( istrip - stripmax ) <= std::max(UShort_t(1),std::min(maxsepcoord,maxsep)) ){
+        sumx += hitpos * ADCstrip;
+        sumx2 += pow(hitpos,2) * ADCstrip;
+        sumwx += ADCstrip;
+      }
+    }
+
+    // clusttemp.isampmaxDeconv = 0;
+    // clusttemp.icombomaxDeconv = 0;
+    clusttemp.isampmax = 0; 
+    double maxADC = 0.0;
+    // double maxADC_deconv = 0.0;
+    // double maxADCcombo_deconv = 0.0;
+
+    for( int isamp=0; isamp<fN_MPD_TIME_SAMP; isamp++ ){
+      if( isamp == 0 || clusttemp.ADCsamples[isamp] > maxADC ){
+        maxADC = clusttemp.ADCsamples[isamp];
+        clusttemp.isampmax = isamp;
+      }
+
+      // if( isamp == 0 || clusttemp.DeconvADCsamples[isamp] > maxADC_deconv ){
+      //   maxADC_deconv = clusttemp.DeconvADCsamples[isamp];
+      //   clusttemp.isampmaxDeconv = isamp;
+      // }
+
+  //     double combotemp = clusttemp.DeconvADCsamples[isamp];
+  //     if( isamp == 0 ){
+  // clusttemp.icombomaxDeconv = 0;
+  // maxADCcombo_deconv = combotemp;
+  //     } else {
+  // combotemp += clusttemp.DeconvADCsamples[isamp-1];
+  // if( combotemp > maxADCcombo_deconv ){
+  //   maxADCcombo_deconv = combotemp;
+  //   clusttemp.icombomaxDeconv = isamp; 
+  // }
+  //     }
+  //     if( isamp + 1 == fN_MPD_TIME_SAMP && clusttemp.DeconvADCsamples[isamp] > maxADCcombo_deconv ){
+  // maxADCcombo_deconv = clusttemp.DeconvADCsamples[isamp];
+  // clusttemp.icombomaxDeconv = fN_MPD_TIME_SAMP;
+  //     } 
+   }
+
+    clusttemp.hitpos_mean = sumx / sumwx;
+    clusttemp.hitpos_sigma = sqrt( sumx2/sumwx - pow(clusttemp.hitpos_mean,2) );
+    clusttemp.clusterADCsum = sumADC;
+    clusttemp.clustergoodADCsum = sumgoodADC;
+    FitClusterTime( clusttemp );
+    clusttemp.keep = true;
+
+    clusters[nclust] = clusttemp;
+    nclust++;
+  }
+
+  localmaxima.clear();
+  islocalmax.clear();
+}
+
+void SBSGEMModule::fill_goodADC_2D_hit_arrays(){
+
+  fHits_goodADC.clear();
+  fN2Dhits_goodADC = 0;
+
+  UInt_t max_goodADC_hits = std::min( fNclustU_goodADC*fNclustV_goodADC, fMAX2DHITS );
+  fHits_goodADC.resize( max_goodADC_hits );
+
+  bool maxhits_exceeded = false;
+
+  for ( UInt_t iu=0; iu<fNclustU_goodADC; iu++ ){
+    for ( UInt_t iv=0; iv<fNclustV_goodADC; iv++ ){
+
+      if ( fN2Dhits_goodADC >= fMAX2DHITS ){
+        maxhits_exceeded = true;
+        break;
+      }
+
+      sbsgemhit_t hittemp;
+
+      hittemp.keep = true;
+      hittemp.highquality = true; // For MC truth/good-ADC.
+      hittemp.ontrack = false;
+      hittemp.trackidx = -1;
+      hittemp.iuclust = iu;
+      hittemp.ivclust = iv;
+      hittemp.uhit = fUclusters_goodADC[iu].hitpos_mean;
+      hittemp.vhit = fVclusters_goodADC[iv].hitpos_mean;
+
+      double pos_maxstripu = ( fUclusters_goodADC[iu].istripmax + 0.5 - 0.5*fNstripsU ) * fUStripPitch + fUStripOffset;
+      double pos_maxstripv = ( fVclusters_goodADC[iv].istripmax + 0.5 - 0.5*fNstripsV ) * fVStripPitch + fVStripOffset;
+      //"Cluster moments" defined as differences between reconstructed hit position and center of strip with max. signal in the cluster:
+      hittemp.umom = (hittemp.uhit - pos_maxstripu)/fUStripPitch;
+      hittemp.vmom = (hittemp.vhit - pos_maxstripv)/fVStripPitch;
+
+      TVector2 UVtemp(hittemp.uhit,hittemp.vhit);
+      TVector2 XYtemp = UVtoXY( UVtemp );
+
+      hittemp.xhit = XYtemp.X();
+      hittemp.yhit = XYtemp.Y();
+
+      if ( IsInActiveArea( hittemp.xhit, hittemp.yhit ) ){
+        
+        //hittemp.thit
+        hittemp.Ehit = 0.5*(fUclusters_goodADC[iu].clusterADCsum + fVclusters_goodADC[iv].clusterADCsum);
+        hittemp.goodADC_Ehit = 0.5*(fUclusters_goodADC[iu].clustergoodADCsum + fVclusters_goodADC[iv].clustergoodADCsum);
+        
+        TVector3 hitpos_global = DetToTrackCoord( hittemp.xhit, hittemp.yhit );
+        hittemp.xghit = hitpos_global.X();
+        hittemp.yghit = hitpos_global.Y();
+        hittemp.zghit = hitpos_global.Z();
+
+        hittemp.ADCasym = ( fUclusters_goodADC[iu].clusterADCsum - fVclusters_goodADC[iv].clusterADCsum )/( 2.0*hittemp.Ehit );
+
+        hittemp.corrcoeff_clust = CorrCoeff( fN_MPD_TIME_SAMP, fUclusters_goodADC[iu].ADCsamples, fVclusters_goodADC[iv].ADCsamples );
+
+        //To do: define timing. Initialize to 0 for now.
+        hittemp.thit = 0.0;
+        hittemp.thitcorr = 0.0;
+        hittemp.tdiff = 0.0;
+
+        fHits_goodADC[fN2Dhits_goodADC++] = hittemp;
+      }
+    }
+
+    if ( maxhits_exceeded ) break;
+  }
+
+  fHits_goodADC.resize(fN2Dhits_goodADC);
 }
 
 void    SBSGEMModule::Print( Option_t* opt) const{
@@ -7628,6 +7847,16 @@ Int_t SBSGEMModule::GetStripNumber( UInt_t rawstrip, UInt_t pos, UInt_t invert )
   }
   
   return RstripPos;
+}
+
+Int_t SBSGEMModule::GetStripNumberFromPos(Double_t hitpos, SBSGEM::GEMaxis_t axis) {
+
+  int nstrips = (axis == SBSGEM::kUaxis) ? fNstripsU : fNstripsV;
+  double pitch = (axis == SBSGEM::kUaxis) ? fUStripPitch : fVStripPitch;
+  double offset = (axis == SBSGEM::kUaxis) ? fUStripOffset : fVStripOffset;
+
+  return static_cast<int>( (hitpos - offset) / pitch - 0.5 + 0.5 * nstrips );
+
 }
 
 void SBSGEMModule::filter_1Dhits(SBSGEM::GEMaxis_t axis){
